@@ -1,0 +1,37 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run unit tests
+        run: dotnet test tests/MuseLauncher.Core.Tests/MuseLauncher.Core.Tests.csproj -c Release
+
+      - name: Publish MuseLauncher (win-x64)
+        run: dotnet publish src/MuseLauncher/MuseLauncher.csproj -c Release -r win-x64 --self-contained false -o dist/MuseLauncher
+
+      - name: Bundle full-featured sing-box.exe
+        run: pwsh -File scripts/fetch-singbox.ps1 -OutDir dist/MuseLauncher
+
+      - name: Package zip
+        run: Compress-Archive -Path dist/MuseLauncher/* -DestinationPath dist/MuseLauncher-win-x64.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-launcher-windows
+          path: dist/MuseLauncher-win-x64.zip
+          retention-days: 30

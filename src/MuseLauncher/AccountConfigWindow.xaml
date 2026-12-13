@@ -80,12 +80,15 @@
 
         <!-- 代理 -->
         <TextBlock x:Name="LblProxy" Text="代理" Style="{StaticResource FieldLabel}" Margin="0,14,0,0"/>
-        <TextBox x:Name="ProxyInput" Style="{StaticResource FieldInput}" Margin="0,8,0,0"/>
+        <TextBox x:Name="ProxyInput" Style="{StaticResource FieldInput}" Margin="0,8,0,0" TextChanged="OnProxyChanged"/>
+        <TextBlock x:Name="ProxyNodeBadge" Foreground="#3D7FFF" FontSize="11.5" FontWeight="SemiBold"
+                   Margin="0,5,0,0" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
         <DockPanel Margin="0,8,0,0" LastChildFill="False">
-            <Button x:Name="DetectBtn" Content="探测" Style="{StaticResource SmallBtn}" Click="OnDetectClick"/>
-            <Button x:Name="TestBtn" Content="测活" Style="{StaticResource SmallBtn}" Margin="8,0,0,0" Click="OnTestClick"/>
+            <Button x:Name="PickNodeBtn" Content="选节点" Style="{StaticResource SmallBtn}" Click="OnPickNodeClick"/>
+            <Button x:Name="DetectBtn" Content="探测" Style="{StaticResource SmallBtn}" Margin="6,0,0,0" Click="OnDetectClick"/>
+            <Button x:Name="TestBtn" Content="测活" Style="{StaticResource SmallBtn}" Margin="6,0,0,0" Click="OnTestClick"/>
             <TextBlock x:Name="TestStatus" DockPanel.Dock="Right" Foreground="#8A9099" FontSize="11.5"
-                       VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="270" TextAlignment="Right"/>
+                       VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="220" TextAlignment="Right"/>
         </DockPanel>
 
         <!-- 绕过控制仅约束浏览器的代理规则，不是系统级防直连 -->

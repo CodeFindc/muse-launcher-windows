@@ -20,8 +20,14 @@ public class Account
     /// <summary>自定义图片头像（可为应用数据 avatars 目录文件名，或本地图片完整路径；空表示使用文字头像）</summary>
     public string AvatarImage { get; set; } = "";
 
-    /// <summary>代理地址，空 = 跟随系统网络</summary>
+    /// <summary>代理地址，空 = 跟随系统网络（支持 http/https/socks5 以及 vless/trojan/ss/hy2/vmess/tuic/singbox 协议）</summary>
     public string Proxy { get; set; } = "";
+
+    /// <summary>若代理来自订阅节点，记录所属订阅 ID（刷新订阅时自动同步同名节点）</summary>
+    public string ProxySubId { get; set; } = "";
+
+    /// <summary>若代理来自订阅节点，记录节点备注名</summary>
+    public string ProxyNodeName { get; set; } = "";
 
     /// <summary>取消浏览器的本机地址代理绕过；不是系统级防直连。</summary>
     public bool ForceProxy { get; set; }
@@ -37,6 +43,8 @@ public class Account
         Avatar = Avatar,
         AvatarImage = AvatarImage,
         Proxy = Proxy,
+        ProxySubId = ProxySubId,
+        ProxyNodeName = ProxyNodeName,
         ForceProxy = ForceProxy,
         Tags = new List<string>(Tags),
         Logged = Logged,

@@ -31,6 +31,10 @@ public static class AccountJsonCodec
             };
             if (!string.IsNullOrWhiteSpace(account.AvatarImage))
                 entry["avatarImage"] = account.AvatarImage.Trim();
+            if (!string.IsNullOrWhiteSpace(account.ProxySubId))
+                entry["proxySubId"] = account.ProxySubId.Trim();
+            if (!string.IsNullOrWhiteSpace(account.ProxyNodeName))
+                entry["proxyNodeName"] = account.ProxyNodeName.Trim();
             output.Add(entry);
         }
         return JsonSerializer.Serialize(output, WriteOptions);
@@ -68,6 +72,10 @@ public static class AccountJsonCodec
                         account.AvatarImage = (avatarImage.GetString() ?? "").Trim();
                     if (item.TryGetProperty("proxy", out var proxy) && proxy.ValueKind == JsonValueKind.String)
                         account.Proxy = proxy.GetString() ?? "";
+                    if (item.TryGetProperty("proxySubId", out var proxySubId) && proxySubId.ValueKind == JsonValueKind.String)
+                        account.ProxySubId = proxySubId.GetString() ?? "";
+                    if (item.TryGetProperty("proxyNodeName", out var proxyNodeName) && proxyNodeName.ValueKind == JsonValueKind.String)
+                        account.ProxyNodeName = proxyNodeName.GetString() ?? "";
                     if (item.TryGetProperty("forceProxy", out var force) && force.ValueKind == JsonValueKind.True)
                         account.ForceProxy = true;
                     if (item.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array)

@@ -27,14 +27,20 @@ public partial class AccountConfigWindow : Window
     private bool testing;
     private bool detecting;
     private string avatarImagePath = "";
+    private string selectedProxySubId = "";
+    private string selectedProxyNodeName = "";
+    private bool updatingProxyProgrammatically;
+    private readonly ProxySubscriptionStore subStore = ProxySubscriptionDialogs.CreateDefaultStore();
+    private readonly AccountsStore? accountsStore;
 
     public bool Saved { get; private set; }
     public bool ProxyChanged { get; private set; }
 
-    public AccountConfigWindow(Account account, Action<Account> save, string? avatarDirectory = null, ThemePalette? palette = null)
+    public AccountConfigWindow(Account account, Action<Account> save, string? avatarDirectory = null, ThemePalette? palette = null, AccountsStore? accountsStore = null)
     {
         original = account.Clone();
         accountId = account.Id;
+        this.accountsStore = accountsStore;
         this.avatarDirectory = Path.GetFullPath(avatarDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MuseLauncher", "Avatars"));
         this.save = save;
@@ -46,7 +52,12 @@ public partial class AccountConfigWindow : Window
         AvatarInput.Text = account.Avatar;
         LoadAvatarImage(account.AvatarImage);
         NameInput.Text = account.Name;
+        selectedProxySubId = account.ProxySubId ?? "";
+        selectedProxyNodeName = account.ProxyNodeName ?? "";
+        updatingProxyProgrammatically = true;
         ProxyInput.Text = account.Proxy;
+        updatingProxyProgrammatically = false;
+        UpdateProxyNodeBadge();
         ForceProxyCheck.IsChecked = account.ForceProxy;
         TagsInput.Text = string.Join(", ", account.Tags);
         UpdateTile();
@@ -80,7 +91,10 @@ public partial class AccountConfigWindow : Window
         AvatarInput.Text = initAvatar;
         LoadAvatarImage(initImg);
         NameInput.Text = pool.Name;
+        updatingProxyProgrammatically = true;
         ProxyInput.Text = initProxy;
+        updatingProxyProgrammatically = false;
+        UpdateProxyNodeBadge();
         ForceProxyCheck.IsChecked = initForce;
         TagsInput.Text = string.Join(", ", pool.Tags);
         UpdateTile();
@@ -97,6 +111,7 @@ public partial class AccountConfigWindow : Window
         HintAvatar.Text = Strings.ConfigAvatarHint;
         LblName.Text = Strings.ConfigName;
         LblProxy.Text = Strings.ConfigProxy;
+        PickNodeBtn.Content = Strings.IsChinese ? "选节点" : "Nodes";
         DetectBtn.Content = Strings.ConfigProxyDetect;
         TestBtn.Content = Strings.ConfigProxyTest;
         ForceProxyCheck.Content = Strings.ConfigProxyForceCheck;
@@ -128,7 +143,7 @@ public partial class AccountConfigWindow : Window
             input.Background = palette.InputBg;
             input.BorderBrush = palette.BorderBrush;
         }
-        foreach (var btn in new[] { UploadAvatarBtn, ClearAvatarBtn, DetectBtn, TestBtn, ShortcutBtn, CancelBtn })
+        foreach (var btn in new[] { UploadAvatarBtn, ClearAvatarBtn, PickNodeBtn, DetectBtn, TestBtn, ShortcutBtn, CancelBtn })
         {
             btn.Background = palette.ButtonBg;
             btn.Foreground = palette.Foreground;
@@ -167,6 +182,11 @@ public partial class AccountConfigWindow : Window
             {
                 // 暂时不可读时保留路径，避免仅编辑名称就清掉原头像配置。
             }
+        }
+        if (AvatarImagePreview.Source == null && originalPool == null && accountId > 0)
+        {
+            var museBmp = AvatarStore.LoadMuseAvatar(accountId);
+            if (museBmp != null) AvatarImagePreview.Source = museBmp;
         }
         AvatarImagePreview.Visibility = AvatarImagePreview.Source == null
             ? Visibility.Collapsed : Visibility.Visible;
@@ -291,9 +311,17 @@ public partial class AccountConfigWindow : Window
             var avatar = LimitText(AvatarInput.Text.Trim(), 2);
             var proxy = ProxyInput.Text.Trim();
             var forceProxy = ForceProxyCheck.IsChecked == true;
-            var configuration = ProxyConfiguration.Parse(proxy);
-            if (forceProxy && configuration == null)
-                throw new FormatException(Strings.ConfigProxyForceRequiresAddr);
+            var isSingBox = ProxyUriParser.IsBridgeProtocol(proxy);
+            if (isSingBox)
+            {
+                _ = ProxyUriParser.ToSingBoxOutbound(proxy);
+            }
+            else
+            {
+                var configuration = ProxyConfiguration.Parse(proxy);
+                if (forceProxy && configuration == null)
+                    throw new FormatException(Strings.ConfigProxyForceRequiresAddr);
+            }
             var tags = TagsInput.Text.Split(',', '，').Select(t => LimitText(t.Trim(), 8))
                 .Where(t => t.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
@@ -332,6 +360,8 @@ public partial class AccountConfigWindow : Window
             var name = LimitText(NameInput.Text.Trim(), 16);
             if (!string.IsNullOrEmpty(name)) draft.Name = name;
             draft.Proxy = proxy;
+            draft.ProxySubId = selectedProxySubId;
+            draft.ProxyNodeName = selectedProxyNodeName;
             draft.ForceProxy = forceProxy;
             draft.Tags = tags;
 
@@ -376,7 +406,30 @@ public partial class AccountConfigWindow : Window
         timeout.CancelAfter(TestTimeout);
         try
         {
-            var proxy = ProxyConfiguration.Parse(ProxyInput.Text.Trim())
+            var rawProxy = ProxyInput.Text.Trim();
+            if (string.IsNullOrEmpty(rawProxy))
+                throw new FormatException(Strings.ConfigProxyEmpty);
+
+            if (ProxyUriParser.IsBridgeProtocol(rawProxy))
+            {
+                _ = ProxyUriParser.ToSingBoxOutbound(rawProxy);
+                await using var sbBridge = await SingBoxProcessBridge.StartAsync(rawProxy, timeout.Token);
+                using var sbHandler = new HttpClientHandler
+                {
+                    UseProxy = true,
+                    Proxy = new WebProxy(sbBridge.Address),
+                    AllowAutoRedirect = false,
+                };
+                using var sbClient = new HttpClient(sbHandler) { Timeout = TestTimeout };
+                using var sbResp = await sbClient.GetAsync(TestUri, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                var proto = ProxyUriParser.ProtocolLabel(rawProxy);
+                TestStatus.Text = sbResp.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent
+                    ? $"{Strings.F(nameof(Strings.ConfigProxyOkMsFmt), started.ElapsedMilliseconds)} · {proto}"
+                    : Strings.F(nameof(Strings.ConfigProxyHttpStatusFmt), (int)sbResp.StatusCode);
+                return;
+            }
+
+            var proxy = ProxyConfiguration.Parse(rawProxy)
                 ?? throw new FormatException(Strings.ConfigProxyEmpty);
             // 与浏览器走完全相同的桥接/认证路径，SOCKS 测活不再只检查 TCP 端口。
             await using var bridge = await LoopbackProxyBridge.StartAsync(proxy, timeout.Token);
@@ -402,7 +455,7 @@ public partial class AccountConfigWindow : Window
         catch (Exception ex)
         {
             // 不拼入原始地址，避免将用户输入的账密记入错误或日志。
-            TestStatus.Text = ex is FormatException ? ex.Message
+            TestStatus.Text = ex is FormatException or InvalidOperationException ? ex.Message
                 : Strings.ConfigProxyReqFailed;
             Log.I("MuseProxy", "probe failed: " + ex.GetType().Name);
         }
@@ -410,6 +463,65 @@ public partial class AccountConfigWindow : Window
         {
             testing = false;
             if (!lifetime.IsCancellationRequested) TestBtn.IsEnabled = true;
+        }
+    }
+
+    private void OnProxyChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+    {
+        if (updatingProxyProgrammatically) return;
+        var raw = ProxyInput.Text.Trim();
+        var matched = subStore.FindNodeByRawUri(raw);
+        if (matched != null)
+        {
+            selectedProxySubId = matched.SubscriptionId;
+            selectedProxyNodeName = matched.DisplayName;
+        }
+        else
+        {
+            selectedProxySubId = "";
+            selectedProxyNodeName = ProxyUriParser.ExtractDisplayName(raw) ?? "";
+        }
+        UpdateProxyNodeBadge();
+    }
+
+    private void OnPickNodeClick(object sender, RoutedEventArgs e)
+    {
+        var storeForSync = accountsStore ?? new AccountsStore(new FileKeyValueStore(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MuseLauncher", "accounts.json")));
+        var picked = ProxySubscriptionDialogs.ShowNodePickerDialog(
+            this, subStore, storeForSync, ProxyInput.Text.Trim(), palette);
+        if (picked == null) return;
+        updatingProxyProgrammatically = true;
+        ProxyInput.Text = picked.RawUri;
+        updatingProxyProgrammatically = false;
+        selectedProxySubId = picked.SubscriptionId;
+        selectedProxyNodeName = picked.DisplayName;
+        UpdateProxyNodeBadge();
+        OnTestClick(sender, e);
+    }
+
+    private void UpdateProxyNodeBadge()
+    {
+        if (ProxyNodeBadge == null) return;
+        var raw = ProxyInput?.Text.Trim() ?? "";
+        if (string.IsNullOrEmpty(raw) || !ProxyUriParser.IsBridgeProtocol(raw))
+        {
+            ProxyNodeBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var label = !string.IsNullOrEmpty(selectedProxyNodeName)
+            ? selectedProxyNodeName
+            : (subStore.FindNodeByRawUri(raw)?.DisplayName ?? ProxyUriParser.ExtractDisplayName(raw));
+        if (!string.IsNullOrEmpty(label))
+        {
+            ProxyNodeBadge.Text = Strings.IsChinese
+                ? $"当前节点：{label}（{ProxyUriParser.ProtocolLabel(raw)}）"
+                : $"Bound node: {label} ({ProxyUriParser.ProtocolLabel(raw)})";
+            ProxyNodeBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ProxyNodeBadge.Visibility = Visibility.Collapsed;
         }
     }
 

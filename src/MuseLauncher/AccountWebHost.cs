@@ -31,6 +31,7 @@ public sealed class AccountWebHost : IAsyncDisposable
     private readonly string profileDirectory;
     private CoreWebView2Environment? environment;
     private LoopbackProxyBridge? proxyBridge;
+    private SingBoxProcessBridge? singBoxBridge;
     private Task? disposeTask;
     private int? browserProcessId;
     private bool disposing;
@@ -77,6 +78,7 @@ public sealed class AccountWebHost : IAsyncDisposable
     public event Action<AccountWebHost, string>? CurrentUrlChanged;
     public event Action<AccountWebHost, string>? TaskEventReceived;
     public event Action<AccountWebHost, string>? PoolEventReceived;
+    public event Action<AccountWebHost, string>? MuseAvatarReceived;
     public event Action<AccountWebHost, string>? DownloadCompleted;
     public event Action<AccountWebHost, bool, string?>? SharedFeedCompleted;
 
@@ -108,9 +110,18 @@ public sealed class AccountWebHost : IAsyncDisposable
         bool taskBoardEnabled = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var proxy = ProxyConfiguration.Parse(configuration.Proxy);
-        if (configuration.ForceProxy && proxy == null)
-            throw new FormatException("启用代理绕过控制时必须填写有效代理，不能回退为系统网络");
+        var isSingBox = ProxyUriParser.IsBridgeProtocol(configuration.Proxy);
+        ProxyConfiguration? proxy = null;
+        if (isSingBox)
+        {
+            _ = ProxyUriParser.ToSingBoxOutbound(configuration.Proxy);
+        }
+        else
+        {
+            proxy = ProxyConfiguration.Parse(configuration.Proxy);
+            if (configuration.ForceProxy && proxy == null)
+                throw new FormatException("启用代理绕过控制时必须填写有效代理，不能回退为系统网络");
+        }
 
         var profile = Path.GetFullPath(configuration.ProfileDirectory ?? ProfileDir(accountId));
         if (PendingProfileExits.TryGetValue(profile, out var pendingExit))
@@ -136,11 +147,15 @@ public sealed class AccountWebHost : IAsyncDisposable
         };
         try
         {
-            if (proxy != null)
+            if (isSingBox)
+                host.singBoxBridge = await SingBoxProcessBridge.StartAsync(configuration.Proxy, cancellationToken);
+            else if (proxy != null)
                 host.proxyBridge = await LoopbackProxyBridge.StartAsync(proxy, cancellationToken);
 
             var arguments = new List<string>();
-            if (host.proxyBridge != null)
+            if (host.singBoxBridge != null)
+                arguments.Add("--proxy-server=" + host.singBoxBridge.Address.GetLeftPart(UriPartial.Authority));
+            else if (host.proxyBridge != null)
                 arguments.Add("--proxy-server=" + host.proxyBridge.Address.GetLeftPart(UriPartial.Authority));
             if (configuration.ForceProxy)
                 arguments.Add("--proxy-bypass-list=<-loopback>");
@@ -168,7 +183,7 @@ public sealed class AccountWebHost : IAsyncDisposable
             host.AttachEvents();
             host.ApplyDownloadDirectory(downloadDirectory);
             await host.ApplyThemeAsync(isDarkTheme, syncDom: false);
-            Log.I("MuseWebview", $"created id={accountId} proxy={(proxy == null ? "system" : proxy.DisplayAddress)}");
+            Log.I("MuseWebview", $"created id={accountId} proxy={(isSingBox ? ProxyUriParser.SanitizeForLog(configuration.Proxy) : (proxy == null ? "system" : proxy.DisplayAddress))}");
             return host;
         }
         catch
@@ -260,6 +275,7 @@ public sealed class AccountWebHost : IAsyncDisposable
                 if (autoApproveLevel > AutoApproveHelper.LevelOff) _ = ApplyAutoApproveLevelAsync(autoApproveLevel);
                 if (taskBoardEnabled) _ = ApplyTaskBoardAsync(true);
                 if (!string.IsNullOrEmpty(activePoolId)) _ = ApplyPoolBridgeAsync(activePoolId, activePoolName);
+                _ = ScheduleMuseAvatarExtractAsync();
             }
             NavigationCompleted?.Invoke(this, success, ErrorMessage);
         };
@@ -274,6 +290,11 @@ public sealed class AccountWebHost : IAsyncDisposable
             if (raw.Contains("__musePool", StringComparison.Ordinal))
             {
                 PoolEventReceived?.Invoke(this, raw);
+                return;
+            }
+            if (raw.Contains("__museAvatar", StringComparison.Ordinal))
+            {
+                MuseAvatarReceived?.Invoke(this, raw);
                 return;
             }
             if (taskBoardEnabled)
@@ -1113,6 +1134,22 @@ public sealed class AccountWebHost : IAsyncDisposable
         + "cookieNames:document.cookie.split(';').filter(Boolean).map(x=>x.trim().split('=')[0])})}"
         + "catch(e){return 'unavailable'}})()");
 
+    private async Task ScheduleMuseAvatarExtractAsync()
+    {
+        foreach (var delayMs in new[] { 1500, 4500 })
+        {
+            try
+            {
+                await Task.Delay(delayMs);
+                if (disposing || Control.CoreWebView2 == null) return;
+                var url = Control.CoreWebView2.Source ?? "";
+                if (!MuseUrlHelper.IsMusePage(url)) return;
+                await Control.CoreWebView2.ExecuteScriptAsync(MuseAvatarHelper.BuildExtractScript());
+            }
+            catch { }
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
         Control.Dispatcher.VerifyAccess();
@@ -1129,6 +1166,7 @@ public sealed class AccountWebHost : IAsyncDisposable
         CurrentUrlChanged = null;
         TaskEventReceived = null;
         PoolEventReceived = null;
+        MuseAvatarReceived = null;
         DownloadCompleted = null;
         SharedFeedCompleted = null;
         pendingSharedFeedFiles = null;
@@ -1152,6 +1190,11 @@ public sealed class AccountWebHost : IAsyncDisposable
         try
         {
             if (proxyBridge != null) await proxyBridge.DisposeAsync();
+        }
+        catch (Exception ex) { failure ??= ex; }
+        try
+        {
+            if (singBoxBridge != null) await singBoxBridge.DisposeAsync();
         }
         catch (Exception ex) { failure ??= ex; }
 

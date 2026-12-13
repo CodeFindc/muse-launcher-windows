@@ -17,6 +17,7 @@ public partial class GlobalSettingsWindow : Window
     private readonly Func<string> pickDownloadDir;
     private readonly Func<string> resetDownloadDir;
     private readonly Action openCredentials;
+    private readonly Action? openSubscriptions;
     private readonly Action checkUpdate;
     private readonly bool hasUpdate;
     private readonly string currentVersion;
@@ -48,7 +49,8 @@ public partial class GlobalSettingsWindow : Window
         Func<string> pickDownloadDir,
         Func<string> resetDownloadDir,
         Action openCredentials,
-        Action checkUpdate)
+        Action checkUpdate,
+        Action? openSubscriptions = null)
     {
         this.isDarkTheme = isDarkTheme;
         currentLanguagePref = LanguageHelper.Normalize(languagePref);
@@ -65,6 +67,7 @@ public partial class GlobalSettingsWindow : Window
         this.pickDownloadDir = pickDownloadDir;
         this.resetDownloadDir = resetDownloadDir;
         this.openCredentials = openCredentials;
+        this.openSubscriptions = openSubscriptions;
         this.checkUpdate = checkUpdate;
         this.hasUpdate = hasUpdate;
         this.currentVersion = currentVersion;
@@ -117,6 +120,12 @@ public partial class GlobalSettingsWindow : Window
         LblDownload.Text = Strings.GsDownloadTitle;
         BtnResetDir.Content = Strings.GsDownloadReset;
         BtnPickDir.Content = Strings.GsDownloadPick;
+
+        LblSubscriptions.Text = Strings.IsChinese ? "代理订阅（内置 sing-box）" : "Proxy Subscriptions (sing-box)";
+        SubSubscriptions.Text = Strings.IsChinese
+            ? "支持 VLESS / Trojan / SS / Hy2 / Clash / sing-box 订阅，无 VPN 分流"
+            : "Import VLESS / Trojan / SS / Hy2 / Clash / sing-box subscriptions (no VPN)";
+        BtnSubscriptions.Content = Strings.IsChinese ? "管理" : "Manage";
 
         LblCredentials.Text = Strings.GsCredentialsTitle;
         SubCredentials.Text = Strings.GsCredentialsSub;
@@ -190,13 +199,13 @@ public partial class GlobalSettingsWindow : Window
     private void ApplyTheme()
     {
         Background = palette.DrawerBg;
-        foreach (var card in new[] { CardTheme, CardLanguage, CardAutoApprove, CardTaskBoard, CardSharedSpace, CardDownload, CardCredentials, CardUpdate })
+        foreach (var card in new[] { CardTheme, CardLanguage, CardAutoApprove, CardTaskBoard, CardSharedSpace, CardDownload, CardSubscriptions, CardCredentials, CardUpdate })
             card.Background = palette.CardBg;
-        foreach (var title in new[] { LblTheme, LblLanguage, LblAutoApprove, LblTaskBoard, LblSharedSpace, LblDownload, LblCredentials, LblUpdate, TxtL0Title, TxtL1Title, TxtL2Title, TxtL3Title })
+        foreach (var title in new[] { LblTheme, LblLanguage, LblAutoApprove, LblTaskBoard, LblSharedSpace, LblDownload, LblSubscriptions, LblCredentials, LblUpdate, TxtL0Title, TxtL1Title, TxtL2Title, TxtL3Title })
             title.Foreground = palette.Foreground;
-        foreach (var sub in new[] { SubTheme, SubLanguage, SubAutoApprove, SubTaskBoard, SubSharedSpace, LblSharedAutoArchive, SubDownload, SubCredentials, SubUpdate, TxtL0Desc, TxtL1Desc, TxtL2Desc, TxtL3Desc })
+        foreach (var sub in new[] { SubTheme, SubLanguage, SubAutoApprove, SubTaskBoard, SubSharedSpace, LblSharedAutoArchive, SubDownload, SubSubscriptions, SubCredentials, SubUpdate, TxtL0Desc, TxtL1Desc, TxtL2Desc, TxtL3Desc })
             sub.Foreground = palette.MutedText;
-        foreach (var btn in new[] { BtnThemeToggle, BtnResetDir, BtnPickDir, BtnCredentials, BtnCheckUpdate })
+        foreach (var btn in new[] { BtnThemeToggle, BtnResetDir, BtnPickDir, BtnSubscriptions, BtnCredentials, BtnCheckUpdate })
         {
             btn.Background = palette.ButtonBg;
             btn.Foreground = palette.Foreground;
@@ -287,6 +296,11 @@ public partial class GlobalSettingsWindow : Window
         currentDownloadDir = resetDownloadDir() ?? "";
         SubDownload.Text = string.IsNullOrWhiteSpace(currentDownloadDir) ? Strings.GsDownloadDefault : currentDownloadDir;
         BtnResetDir.Visibility = string.IsNullOrWhiteSpace(currentDownloadDir) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnSubscriptionsClick(object sender, RoutedEventArgs e)
+    {
+        openSubscriptions?.Invoke();
     }
 
     private void OnCredentialsClick(object sender, RoutedEventArgs e)

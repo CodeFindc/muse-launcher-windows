@@ -574,7 +574,7 @@ public partial class MainWindow : Window
         DockPanel.SetDock(pill, Dock.Right);
         header.Children.Add(pill);
 
-        var tile = AvatarStore.MakeAvatarTile(22, account?.Avatar, account?.AvatarImage, palette);
+        var tile = AvatarStore.MakeAvatarTile(22, account?.Avatar, AvatarStore.ResolveEffectiveAvatarImage(account), palette);
         DockPanel.SetDock(tile, Dock.Left);
         header.Children.Add(tile);
 
@@ -689,9 +689,116 @@ public partial class MainWindow : Window
             pickDownloadDir: PickDownloadDirectory,
             resetDownloadDir: ResetDownloadDirectory,
             openCredentials: () => OnCredentialsClick(this, new RoutedEventArgs()),
-            checkUpdate: () => OnCheckUpdateClick(this, new RoutedEventArgs()))
+            checkUpdate: () => OnCheckUpdateClick(this, new RoutedEventArgs()),
+            openSubscriptions: () => OpenSubscriptionsDialog())
         { Owner = this };
         dialog.ShowDialog();
+    }
+
+    private void OpenSubscriptionsDialog()
+    {
+        var cur = store.FindById(store.GetCurrentId());
+        var subStore = ProxySubscriptionDialogs.CreateDefaultStore();
+        ProxySubscriptionDialogs.ShowManageDialog(
+            this, subStore, store, cur?.Proxy, palette,
+            onChanged: () => RenderAccounts());
+    }
+
+    private void OnMuseAvatarReceived(AccountWebHost host, string rawJson)
+    {
+        var payload = MuseAvatarHelper.ParsePayload(rawJson);
+        if (payload == null) return;
+        var acct = store.FindById(host.AccountId);
+        // 用户已手动上传自定义图片头像时绝不覆盖
+        if (acct == null || !string.IsNullOrWhiteSpace(acct.AvatarImage)) return;
+
+        var accountId = acct.Id;
+        var rawProxy = acct.Proxy;
+        _ = Task.Run(async () =>
+        {
+            // 1. 静态兜底图（WebP / PNG）
+            bool staticChanged = false;
+            byte[]? staticBytes = MuseAvatarHelper.DecodeDataUrlPng(payload.DataUrl);
+            if (staticBytes == null && !string.IsNullOrWhiteSpace(payload.Url))
+            {
+                staticBytes = await FetchMuseBytesAsync(payload.Url, rawProxy, MuseAvatarHelper.MaxAvatarBytes);
+            }
+            if (staticBytes != null && staticBytes.Length > 0)
+            {
+                staticChanged = AvatarStore.SaveMuseAvatarBytes(accountId, staticBytes);
+            }
+
+            // 2. 480x480 24fps MP4/WebM 状态视频（支持 blob: 内联数据与 https:// URL）
+            string? activeVideoPath = null;
+            if (!string.IsNullOrWhiteSpace(payload.VideoDataUrl))
+            {
+                var vidBytes = MuseAvatarHelper.DecodeDataUrlVideo(payload.VideoDataUrl);
+                if (vidBytes != null && vidBytes.Length > 0)
+                {
+                    activeVideoPath = AvatarStore.SaveMuseVideoByBytes(accountId, payload.VideoMime, vidBytes);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(payload.VideoUrl))
+            {
+                activeVideoPath = AvatarStore.ActivateCachedMuseVideoIfExists(accountId, payload.VideoUrl);
+                if (activeVideoPath == null)
+                {
+                    var vidBytes = await FetchMuseBytesAsync(payload.VideoUrl, rawProxy, MuseAvatarHelper.MaxVideoBytes);
+                    if (vidBytes != null && vidBytes.Length > 0)
+                    {
+                        activeVideoPath = AvatarStore.SaveMuseVideoByUrl(accountId, payload.VideoUrl, vidBytes);
+                    }
+                }
+            }
+
+            if (activeVideoPath == null && !staticChanged) return;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (closing) return;
+                var latest = store.FindById(accountId);
+                if (latest == null || !string.IsNullOrWhiteSpace(latest.AvatarImage)) return;
+                if (activeVideoPath != null
+                    && AvatarStore.UpdateLiveVideoTile(accountId, activeVideoPath, payload.CurrentTimeMs, payload.TransitionMs))
+                {
+                    return; // 已原地双槽交叉淡入切换状态视频，无需重建左侧栏
+                }
+                RenderAccounts();
+            });
+        });
+    }
+
+    private static async Task<byte[]?> FetchMuseBytesAsync(string url, string? rawProxy, int maxBytes)
+    {
+        try
+        {
+            if (ProxyUriParser.IsBridgeProtocol(rawProxy))
+            {
+                await using var sb = await SingBoxProcessBridge.StartAsync(rawProxy!);
+                using var h = new System.Net.Http.HttpClientHandler { UseProxy = true, Proxy = new System.Net.WebProxy(sb.Address) };
+                using var c = new System.Net.Http.HttpClient(h) { Timeout = TimeSpan.FromSeconds(15) };
+                var data = await c.GetByteArrayAsync(url);
+                return data.Length <= maxBytes ? data : null;
+            }
+            if (ProxyConfiguration.TryParse(rawProxy, out var cfg, out _) && cfg != null)
+            {
+                await using var br = await LoopbackProxyBridge.StartAsync(cfg);
+                using var h = new System.Net.Http.HttpClientHandler
+                {
+                    UseProxy = true,
+                    Proxy = new System.Net.WebProxy(br.Address)
+                    {
+                        Credentials = new System.Net.NetworkCredential(br.Username, br.Password),
+                    },
+                };
+                using var c = new System.Net.Http.HttpClient(h) { Timeout = TimeSpan.FromSeconds(15) };
+                var data = await c.GetByteArrayAsync(url);
+                return data.Length <= maxBytes ? data : null;
+            }
+            using var direct = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            var directData = await direct.GetByteArrayAsync(url);
+            return directData.Length <= maxBytes ? directData : null;
+        }
+        catch { return null; }
     }
 
     // ---------- 下载目录 & 在线更新 ----------
@@ -943,6 +1050,7 @@ public partial class MainWindow : Window
             host.CurrentUrlChanged += OnCurrentUrlChanged;
             host.TaskEventReceived += OnTaskEventReceived;
             host.PoolEventReceived += OnHostPoolEvent;
+            host.MuseAvatarReceived += OnMuseAvatarReceived;
             host.DownloadCompleted += OnAccountDownloadCompleted;
             host.SharedFeedCompleted += OnAccountSharedFeedCompleted;
             return host;
@@ -1088,10 +1196,10 @@ public partial class MainWindow : Window
         transition = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         var hasWarmHost = sessions.Snapshot().TryGetValue(id, out var warmHost)
             && !warmHost.IsDisposed && warmHost.HasNavigated && !warmHost.Errored;
-        var version = viewState.Begin(id, showSplash: animate || !hasWarmHost);
+        var version = viewState.Begin(id, showSplash: !hasWarmHost || reload);
         splashShownAt = Environment.TickCount64;
         SplashName.Text = account.Name;
-        SplashTileHost.Child = AvatarStore.MakeAvatarTile(54, account.Avatar, account.AvatarImage, palette);
+        SplashTileHost.Child = AvatarStore.MakeAvatarTile(54, account.Avatar, AvatarStore.ResolveEffectiveAvatarImage(account), palette);
         RenderAccounts();
         RenderSharedSpace();
         RefreshMergedPoolBar();
@@ -1209,6 +1317,7 @@ public partial class MainWindow : Window
             // 落盘成功后才删目录，保存失败不会留下“账号仍在、登录数据已删”的状态。
             store.Remove(id);
             AvatarStore.DeleteImage(existing.AvatarImage);
+            AvatarStore.DeleteMuseAvatar(existing.Id);
             taskBoard.RemoveByAccount(id);
             mergedPools?.RemoveDeletedAccount(id, existing.Name);
             SyncCurrentHostPoolHistory();
@@ -1380,7 +1489,8 @@ public partial class MainWindow : Window
             BorderThickness = new Thickness(active ? 2 : 0),
             Padding = new Thickness(active ? 1.5 : 2),
             Background = active ? palette.RowActiveBg : Brushes.Transparent,
-            Child = AvatarStore.MakeAvatarTile(36, account.Avatar, account.AvatarImage, palette),
+            Child = AvatarStore.MakeAvatarTile(36, account.Avatar, AvatarStore.ResolveEffectiveAvatarImage(account), palette,
+                accountId: account.Id, allowVideo: string.IsNullOrWhiteSpace(account.AvatarImage)),
         });
         avatarHost.Children.Add(new Border
         {
@@ -1437,7 +1547,7 @@ public partial class MainWindow : Window
             {
                 if (renameInput != null) CommitRename(account.Id, renameInput);
             }));
-            dock.Children.Add(AvatarStore.MakeAvatarTile(40, account.Avatar, account.AvatarImage, palette));
+            dock.Children.Add(AvatarStore.MakeAvatarTile(40, account.Avatar, AvatarStore.ResolveEffectiveAvatarImage(account), palette));
             var input = new TextBox
             {
                 Text = account.Name,
@@ -1463,7 +1573,7 @@ public partial class MainWindow : Window
         Button? btnMore = null;
         btnMore = MakeIconBtn("\uE712", Strings.CdMoreActions, () => OpenContextMenuAt(btnMore!, MakeAccountContextMenu(account)));
         dock.Children.Add(btnMore);
-        dock.Children.Add(AvatarStore.MakeAvatarTile(40, account.Avatar, account.AvatarImage, palette));
+        dock.Children.Add(AvatarStore.MakeAvatarTile(40, account.Avatar, AvatarStore.ResolveEffectiveAvatarImage(account), palette));
         var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
         info.Children.Add(new TextBlock
         {
