@@ -119,6 +119,8 @@ public sealed class FileKeyValueStore : IKeyValueStore, IStoreLoadNotice
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
+            if (Directory.Exists(path))
+                throw new IOException("目标配置路径为目录，无法覆盖写入: " + path);
             File.Move(temporary, path, overwrite: true);
         }
         finally

@@ -274,7 +274,7 @@ public static class MuseAvatarHelper
         try
         {
             var bytes = Convert.FromBase64String(b64);
-            return bytes.Length is > 0 and <= maxBytes ? bytes : null;
+            return bytes.Length > 0 && bytes.Length <= maxBytes ? bytes : null;
         }
         catch
         {
