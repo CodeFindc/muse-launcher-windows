@@ -178,6 +178,8 @@ public sealed class AccountWebHost : IAsyncDisposable
             {
                 await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     MergedPoolBridgeHelper.BuildEarlyNetworkSpyScript());
+                await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                    MuseAvatarHelper.BuildEarlyBlobHookScript());
             }
             catch { }
             host.AttachEvents();
@@ -591,13 +593,42 @@ public sealed class AccountWebHost : IAsyncDisposable
         if (filePaths == null || filePaths.Count == 0)
             return new SharedFeedResult(SharedFeedMode.Failed, "没有可投喂的文件");
 
-        var fullPaths = filePaths
+        var sourcePaths = filePaths
             .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p))
             .Select(Path.GetFullPath)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        if (fullPaths.Length == 0)
+        if (sourcePaths.Length == 0)
             return new SharedFeedResult(SharedFeedMode.Failed, "共享区源文件不存在");
+
+        // 64 KiB 流式暂存至本地 cache/uploads（校验非空、<= 250 MiB、清洗安全文件名并免疫源文件被占用）
+        var stagedList = new List<string>(sourcePaths.Length);
+        try
+        {
+            foreach (var src in sourcePaths)
+            {
+                var staged = await AttachmentStagingHelper.StageFileAsync(
+                    src, AttachmentStagingHelper.DefaultStagingDirectory,
+                    AttachmentStagingHelper.DefaultMaxFileBytes);
+                stagedList.Add(staged);
+            }
+        }
+        catch (AttachmentStagingHelper.AttachmentTooLargeException)
+        {
+            CleanupStagedFiles(stagedList);
+            return new SharedFeedResult(SharedFeedMode.Failed, "所选文件超过 250MB 上限，无法上传");
+        }
+        catch (AttachmentStagingHelper.EmptyAttachmentException)
+        {
+            CleanupStagedFiles(stagedList);
+            return new SharedFeedResult(SharedFeedMode.Failed, "所选文件为空，无法上传");
+        }
+        catch (Exception ex)
+        {
+            CleanupStagedFiles(stagedList);
+            return new SharedFeedResult(SharedFeedMode.Failed, "读取上传文件失败：" + ex.Message);
+        }
+        var fullPaths = stagedList.ToArray();
 
         ResumeIfSuspended();
         await CancelPendingSharedFeedAsync();
@@ -743,6 +774,14 @@ public sealed class AccountWebHost : IAsyncDisposable
         {
             Log.I("MuseSharedSpace", $"cdp intercepted feed failed id={AccountId} type={ex.GetType().Name}");
             SharedFeedCompleted?.Invoke(this, false, ex.Message);
+        }
+    }
+
+    private static void CleanupStagedFiles(IEnumerable<string> paths)
+    {
+        foreach (var p in paths)
+        {
+            try { if (File.Exists(p)) File.Delete(p); } catch { }
         }
     }
 

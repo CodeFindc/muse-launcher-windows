@@ -113,6 +113,9 @@ public partial class MainWindow : Window
         Deactivated += (_, _) => { toastTimer.Stop(); ToastPopup.IsOpen = false; };
         Loaded += async (_, _) =>
         {
+            _ = Task.Run(() => AttachmentStagingHelper.WipeStaleStagingFiles(
+                AttachmentStagingHelper.DefaultStagingDirectory,
+                AttachmentStagingHelper.DefaultStaleTtl));
             CheckStoreNotice();
             RenderAccounts();
             if (store.IsFullscreen()) ApplyFullscreen(true);
@@ -1419,6 +1422,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            AttachmentStagingHelper.WipeAllStagingFiles(AttachmentStagingHelper.DefaultStagingDirectory);
             closed = true;
             // 空会话可能同步完成清理；等当前 Closing 事件返回后再关闭。
             _ = Dispatcher.BeginInvoke(new Action(Close));
