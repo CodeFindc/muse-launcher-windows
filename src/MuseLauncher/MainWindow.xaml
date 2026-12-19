@@ -149,6 +149,10 @@
                     </Grid>
 
                     <StackPanel DockPanel.Dock="Bottom" Margin="0,0,0,8">
+                        <Button x:Name="BtnRailToolbox" Style="{StaticResource IconButton}"
+                                ToolTip="多账号工具箱（也可右键或长按头像打开）" Click="OnRailToolboxClick">
+                            <TextBlock x:Name="IconRailToolbox" Text="&#xE90F;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>
+                        </Button>
                         <Button x:Name="BtnRailTheme" Style="{StaticResource IconButton}"
                                 ToolTip="切换日间 / 夜间模式" Click="OnToggleThemeClick">
                             <TextBlock x:Name="IconRailTheme" Text="&#xE706;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>

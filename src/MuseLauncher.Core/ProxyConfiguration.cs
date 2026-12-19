@@ -59,7 +59,7 @@ public sealed class ProxyConfiguration : IEquatable<ProxyConfiguration>
         {
             "http" => ProxyProtocol.Http,
             "https" => ProxyProtocol.Https,
-            "socks5" => ProxyProtocol.Socks5,
+            "socks5" or "socks5h" => ProxyProtocol.Socks5,
             _ => throw Invalid("Supported proxy protocols are http, https and socks5."),
         };
         if (authority.IndexOfAny(['/', '\\', '?', '#']) >= 0)

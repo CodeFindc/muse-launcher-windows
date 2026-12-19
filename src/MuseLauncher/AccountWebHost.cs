@@ -51,6 +51,7 @@ public sealed class AccountWebHost : IAsyncDisposable
 
     public long AccountId { get; }
     public WebView2 Control { get; }
+    internal CoreWebView2Environment? WebViewEnvironment => environment;
     public bool Loaded { get; private set; }
     public bool Errored { get; private set; }
     public string? ErrorMessage { get; private set; }
@@ -79,6 +80,8 @@ public sealed class AccountWebHost : IAsyncDisposable
     public event Action<AccountWebHost, string>? TaskEventReceived;
     public event Action<AccountWebHost, string>? PoolEventReceived;
     public event Action<AccountWebHost, string>? MuseAvatarReceived;
+    public event Action<AccountWebHost, string>? JarvisEventReceived;
+    public event Action<AccountWebHost, string, IReadOnlyDictionary<string, string>>? JarvisNativeRequestObserved;
     public event Action<AccountWebHost, string>? DownloadCompleted;
     public event Action<AccountWebHost, bool, string?>? SharedFeedCompleted;
 
@@ -180,6 +183,8 @@ public sealed class AccountWebHost : IAsyncDisposable
                     MergedPoolBridgeHelper.BuildEarlyNetworkSpyScript());
                 await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     MuseAvatarHelper.BuildEarlyBlobHookScript());
+                await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                    JarvisSessionStore.BuildAutoCaptureScript());
             }
             catch { }
             host.AttachEvents();
@@ -277,6 +282,7 @@ public sealed class AccountWebHost : IAsyncDisposable
                 if (autoApproveLevel > AutoApproveHelper.LevelOff) _ = ApplyAutoApproveLevelAsync(autoApproveLevel);
                 if (taskBoardEnabled) _ = ApplyTaskBoardAsync(true);
                 if (!string.IsNullOrEmpty(activePoolId)) _ = ApplyPoolBridgeAsync(activePoolId, activePoolName);
+                _ = core.ExecuteScriptAsync("try{if(window.__museJarvisRescan)window.__museJarvisRescan();}catch(e){}");
                 _ = ScheduleMuseAvatarExtractAsync();
             }
             NavigationCompleted?.Invoke(this, success, ErrorMessage);
@@ -299,9 +305,35 @@ public sealed class AccountWebHost : IAsyncDisposable
                 MuseAvatarReceived?.Invoke(this, raw);
                 return;
             }
+            if (raw.Contains("\"__museJarvis\"", StringComparison.Ordinal))
+            {
+                JarvisEventReceived?.Invoke(this, raw);
+                return;
+            }
             if (taskBoardEnabled)
                 TaskEventReceived?.Invoke(this, raw);
         };
+        try
+        {
+            // 仅对受信任的 Jarvis/Hatch 域注册被动请求监听，第三方域名零拦截零开销
+            core.AddWebResourceRequestedFilter("https://*.metaaivm.com/*", CoreWebView2WebResourceContext.All);
+            core.AddWebResourceRequestedFilter("https://*.ecto1usercontent.com/*", CoreWebView2WebResourceContext.All);
+            core.AddWebResourceRequestedFilter("https://*.metaaiusercontent.com/*", CoreWebView2WebResourceContext.All);
+            core.AddWebResourceRequestedFilter("https://muse.ai/hatch/*", CoreWebView2WebResourceContext.All);
+            core.AddWebResourceRequestedFilter("https://*.muse.ai/hatch/*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += (_, e) =>
+            {
+                if (disposing || e.Request == null || string.IsNullOrEmpty(e.Request.Uri)) return;
+                var hdrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    foreach (var h in e.Request.Headers) hdrs[h.Key] = h.Value;
+                }
+                catch { }
+                JarvisNativeRequestObserved?.Invoke(this, e.Request.Uri, hdrs);
+            };
+        }
+        catch { }
         core.PermissionRequested += (_, e) =>
         {
             if (disposing) return;
@@ -1173,6 +1205,41 @@ public sealed class AccountWebHost : IAsyncDisposable
         + "cookieNames:document.cookie.split(';').filter(Boolean).map(x=>x.trim().split('=')[0])})}"
         + "catch(e){return 'unavailable'}})()");
 
+    /// <summary>向当前 muse.ai 顶层文档安全回传已保存的 Jarvis 状态（先复验当前 URL 防跨导航 TOCTOU）。</summary>
+    public void PostJarvisSavedStateIfOnMuse(string savedStateJson)
+    {
+        if (disposing || Control.CoreWebView2 == null || string.IsNullOrEmpty(savedStateJson) || savedStateJson == "{}")
+            return;
+        if (!MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source))
+            return;
+        try
+        {
+            Control.CoreWebView2.PostWebMessageAsString("jarvis_state:" + savedStateJson);
+        }
+        catch { }
+    }
+
+    /// <summary>原生通道上传完成后回注 file_ref 附件或刷新 System files 页面（强验 muse.ai 来源）。</summary>
+    public async Task NotifyNativeUploadedAttachmentsAsync(string fileRefItemsJson, string uploadMode)
+    {
+        if (disposing || Control.CoreWebView2 == null) return;
+        if (!MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source)) return;
+        try
+        {
+            if (string.Equals(uploadMode, "files", StringComparison.OrdinalIgnoreCase))
+            {
+                await Control.CoreWebView2.ExecuteScriptAsync("window.location.reload()");
+            }
+            else
+            {
+                var quoted = JsonSerializer.Serialize(fileRefItemsJson);
+                await Control.CoreWebView2.ExecuteScriptAsync(
+                    $"try{{if(window.__museJarvisAddPendingAttachments)window.__museJarvisAddPendingAttachments({quoted});}}catch(e){{}}");
+            }
+        }
+        catch { }
+    }
+
     private async Task ScheduleMuseAvatarExtractAsync()
     {
         foreach (var delayMs in new[] { 1500, 4500 })
@@ -1206,6 +1273,8 @@ public sealed class AccountWebHost : IAsyncDisposable
         TaskEventReceived = null;
         PoolEventReceived = null;
         MuseAvatarReceived = null;
+        JarvisEventReceived = null;
+        JarvisNativeRequestObserved = null;
         DownloadCompleted = null;
         SharedFeedCompleted = null;
         pendingSharedFeedFiles = null;

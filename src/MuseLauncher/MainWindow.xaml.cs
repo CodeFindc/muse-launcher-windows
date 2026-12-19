@@ -85,6 +85,7 @@ public partial class MainWindow : Window
         taskBoardEnabled = store.IsTaskBoardEnabled();
         InitSharedSpace(dataDirectory != null ? Path.Combine(dataDirectory, "SharedSpace") : null);
         InitMergedPools(dataDirectory ?? appDir);
+        InitJarvisAndToolbox(dataDirectory ?? appDir);
         palette = ThemePalette.For(isDarkTheme);
         ApplyLanguage();
         ApplyThemeVisuals();
@@ -288,6 +289,7 @@ public partial class MainWindow : Window
         IconDrawerTheme.Text = isDarkTheme ? "\uE706" : "\uE708";
         IconRailExpand.Foreground = palette.SecondaryText;
         IconRailTasks.Foreground = palette.SecondaryText;
+        IconRailToolbox.Foreground = palette.SecondaryText;
         IconRailTheme.Foreground = palette.SecondaryText;
         IconFullscreen.Foreground = palette.SecondaryText;
         IconRailAdd.Foreground = palette.Accent;
@@ -1054,6 +1056,8 @@ public partial class MainWindow : Window
             host.TaskEventReceived += OnTaskEventReceived;
             host.PoolEventReceived += OnHostPoolEvent;
             host.MuseAvatarReceived += OnMuseAvatarReceived;
+            host.JarvisEventReceived += OnHostJarvisEvent;
+            host.JarvisNativeRequestObserved += OnHostJarvisNativeRequest;
             host.DownloadCompleted += OnAccountDownloadCompleted;
             host.SharedFeedCompleted += OnAccountSharedFeedCompleted;
             return host;
@@ -1321,6 +1325,7 @@ public partial class MainWindow : Window
             store.Remove(id);
             AvatarStore.DeleteImage(existing.AvatarImage);
             AvatarStore.DeleteMuseAvatar(existing.Id);
+            jarvisStore?.Clear(id);
             taskBoard.RemoveByAccount(id);
             mergedPools?.RemoveDeletedAccount(id, existing.Name);
             SyncCurrentHostPoolHistory();
@@ -1422,6 +1427,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            HatchNativeChannel.EvictIdleConnectionsAsync(forceAll: true);
             AttachmentStagingHelper.WipeAllStagingFiles(AttachmentStagingHelper.DefaultStagingDirectory);
             closed = true;
             // 空会话可能同步完成清理；等当前 Closing 事件返回后再关闭。
@@ -1508,7 +1514,13 @@ public partial class MainWindow : Window
             BorderThickness = new Thickness(1.8),
         });
         container.Children.Add(avatarHost);
-        container.MouseLeftButtonUp += async (_, e) => { e.Handled = true; await SwitchTo(account.Id, animate: true); };
+        AttachRailAvatarLongPress(container, account);
+        container.MouseLeftButtonUp += async (_, e) =>
+        {
+            e.Handled = true;
+            if (ConsumeRailLongPressIfTriggered()) return;
+            await SwitchTo(account.Id, animate: true);
+        };
         container.ContextMenu = MakeAccountContextMenu(account);
         return container;
     }
@@ -1625,6 +1637,16 @@ public partial class MainWindow : Window
     private ContextMenu MakeAccountContextMenu(Account account)
     {
         var menu = new ContextMenu();
+        var toolbox = new MenuItem { Header = "🧰 打开工具箱（浏览器/记事本/提示词/交接）" };
+        toolbox.Click += (_, _) => OpenAccountToolbox(account);
+        menu.Items.Add(toolbox);
+
+        var files = new MenuItem { Header = "📁 系统文件管理 (Jarvis)" };
+        files.Click += (_, _) => OpenFileManagerForAccount(account);
+        menu.Items.Add(files);
+
+        menu.Items.Add(new Separator());
+
         var cfg = new MenuItem { Header = Strings.CdConfig };
         cfg.Click += (_, _) => _ = OpenConfigAsync(account.Id);
         menu.Items.Add(cfg);

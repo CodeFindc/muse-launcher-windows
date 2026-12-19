@@ -1,0 +1,143 @@
+<Window x:Class="MuseLauncher.AccountToolboxWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="多账号共享工具箱" Width="880" Height="680" MinWidth="680" MinHeight="520"
+        WindowStartupLocation="CenterOwner" Background="#121419">
+    <Window.Resources>
+        <Style x:Key="TbPillBtn" TargetType="Button">
+            <Setter Property="Foreground" Value="#E9EBEE"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="Background" Value="#1E2127"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="14"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.86"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <DockPanel Margin="16,14,16,14">
+        <!-- 顶栏 -->
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10" LastChildFill="False">
+            <StackPanel VerticalAlignment="Center">
+                <TextBlock x:Name="TvTitle" Text="工具箱" FontSize="17" FontWeight="Bold" Foreground="#E9EBEE"/>
+                <TextBlock x:Name="TvSubtitle" Text="数据区全账号共享" FontSize="11.5" Foreground="#8A9099" Margin="0,2,0,0"/>
+            </StackPanel>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="BtnOpenFiles" Content="📁 系统文件 (Jarvis)" Style="{StaticResource TbPillBtn}"
+                        Background="#3D7FFF" Foreground="White" Margin="0,0,8,0" Click="OnOpenFilesClick"/>
+                <Button x:Name="BtnClose" Content="关闭" Style="{StaticResource TbPillBtn}" Click="OnCloseClick"/>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- 4 Tab 胶囊条 -->
+        <UniformGrid x:Name="TabBar" DockPanel.Dock="Top" Columns="4" Margin="0,0,0,12">
+            <Button x:Name="TabBrowser" Content="🌐 浏览器 / 抓包" Style="{StaticResource TbPillBtn}" Margin="0,0,4,0" Click="OnTabBrowserClick"/>
+            <Button x:Name="TabNotes" Content="🔒 加密记事本" Style="{StaticResource TbPillBtn}" Margin="2,0,2,0" Click="OnTabNotesClick"/>
+            <Button x:Name="TabPrompts" Content="✨ 提示词库" Style="{StaticResource TbPillBtn}" Margin="2,0,2,0" Click="OnTabPromptsClick"/>
+            <Button x:Name="TabHandoff" Content="🔁 跨账号交接" Style="{StaticResource TbPillBtn}" Margin="4,0,0,0" Click="OnTabHandoffClick"/>
+        </UniformGrid>
+
+        <!-- 底部状态提示 -->
+        <TextBlock x:Name="TvFooterStatus" DockPanel.Dock="Bottom" FontSize="11.5" Margin="0,8,0,0" Text="就绪"/>
+
+        <!-- 主面板区域 -->
+        <Grid>
+            <!-- 1. 内置浏览器 / 抓包 / 脚本库 -->
+            <DockPanel x:Name="PaneBrowser" Visibility="Collapsed">
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Margin="0,0,6,0">
+                        <Button x:Name="BtnBack" Content="←" Style="{StaticResource TbPillBtn}" Padding="10,5" Margin="0,0,4,0" Click="OnWebBackClick"/>
+                        <Button x:Name="BtnForward" Content="→" Style="{StaticResource TbPillBtn}" Padding="10,5" Margin="0,0,4,0" Click="OnWebForwardClick"/>
+                        <Button x:Name="BtnReload" Content="↻" Style="{StaticResource TbPillBtn}" Padding="10,5" Click="OnWebReloadClick"/>
+                    </StackPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="6,0,0,0">
+                        <Button x:Name="BtnGo" Content="前往" Style="{StaticResource TbPillBtn}" Background="#3D7FFF" Foreground="White" Margin="0,0,6,0" Click="OnWebGoClick"/>
+                        <Button x:Name="BtnSniff" Content="抓包 (0)" Style="{StaticResource TbPillBtn}" Margin="0,0,6,0" Click="OnOpenSnifferClick"/>
+                        <Button x:Name="BtnScripts" Content="脚本库" Style="{StaticResource TbPillBtn}" Click="OnOpenScriptsClick"/>
+                    </StackPanel>
+                    <TextBox x:Name="EtUrl" Height="32" Padding="10,4" VerticalContentAlignment="Center"
+                             BorderThickness="1" FontSize="12.5" Text="https://muse.ai/" KeyDown="OnUrlKeyDown"/>
+                </DockPanel>
+                <Border x:Name="MiniWebHostBorder" CornerRadius="10" BorderThickness="1">
+                    <Grid x:Name="MiniWebHost">
+                        <TextBlock x:Name="MiniWebPlaceholder"
+                                   Text="输入网址并点击「前往」启动隔离内置浏览器&#x0a;（自动复用当前账号独立 WebView2 Profile 与代理桥接）"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
+                                   FontSize="13" LineHeight="22"/>
+                    </Grid>
+                </Border>
+            </DockPanel>
+
+            <!-- 2. 加密记事本 -->
+            <DockPanel x:Name="PaneNotes" Visibility="Collapsed">
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                    <Button x:Name="BtnAddNote" DockPanel.Dock="Right" Content="+ 新建笔记" Style="{StaticResource TbPillBtn}"
+                            Background="#3D7FFF" Foreground="White" Margin="8,0,0,0" Click="OnAddNoteClick"/>
+                    <TextBox x:Name="EtNoteSearch" Height="32" Padding="10,4" VerticalContentAlignment="Center"
+                             BorderThickness="1" FontSize="12.5" TextChanged="OnNoteSearchChanged" ToolTip="搜索笔记标题或正文"/>
+                </DockPanel>
+                <TextBlock x:Name="TvNoteHint" DockPanel.Dock="Top" Text="采用 Windows DPAPI 用户级加密落盘，全账号共用"
+                           FontSize="11" Margin="0,0,0,6"/>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="NotesListPanel"/>
+                </ScrollViewer>
+            </DockPanel>
+
+            <!-- 3. 提示词库 -->
+            <DockPanel x:Name="PanePrompts" Visibility="Collapsed">
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                    <Button x:Name="BtnAddPrompt" DockPanel.Dock="Right" Content="+ 新建模板" Style="{StaticResource TbPillBtn}"
+                            Background="#3D7FFF" Foreground="White" Margin="8,0,0,0" Click="OnAddPromptClick"/>
+                    <TextBox x:Name="EtPromptSearch" Height="32" Padding="10,4" VerticalContentAlignment="Center"
+                             BorderThickness="1" FontSize="12.5" TextChanged="OnPromptSearchChanged" ToolTip="搜索提示词标题或正文"/>
+                </DockPanel>
+                <StackPanel x:Name="PromptCategoriesPanel" DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8"/>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="PromptsListPanel"/>
+                </ScrollViewer>
+            </DockPanel>
+
+            <!-- 4. 跨账号交接包 -->
+            <DockPanel x:Name="PaneHandoff" Visibility="Collapsed">
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+                    <TextBlock x:Name="LblHandoffExtract" Text="提取范围：" VerticalAlignment="Center" FontSize="12" Margin="0,0,6,0"/>
+                    <Button x:Name="BtnHandoff5" Content="最近 5 条" Style="{StaticResource TbPillBtn}" Margin="0,0,6,0" Click="OnExtract5Click"/>
+                    <Button x:Name="BtnHandoff10" Content="最近 10 条" Style="{StaticResource TbPillBtn}" Margin="0,0,6,0" Click="OnExtract10Click"/>
+                    <Button x:Name="BtnHandoffAll" Content="全部对话" Style="{StaticResource TbPillBtn}" Click="OnExtractAllClick"/>
+                </StackPanel>
+
+                <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                    <TextBox x:Name="EtHandoffInstruction" Height="34" Padding="10,4" VerticalContentAlignment="Center"
+                             BorderThickness="1" FontSize="12.5" Text="请基于以上上下文继续处理：" Margin="0,0,0,8"/>
+                    <DockPanel>
+                        <Button x:Name="BtnSendHandoff" DockPanel.Dock="Right" Content="切换目标账号并注入" Style="{StaticResource TbPillBtn}"
+                                Background="#3D7FFF" Foreground="White" Margin="8,0,0,0" Click="OnSendHandoffClick"/>
+                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="HandoffTargetsPanel" Orientation="Horizontal" VerticalAlignment="Center"/>
+                        </ScrollViewer>
+                    </DockPanel>
+                </StackPanel>
+
+                <TextBox x:Name="EtHandoffPreview" AcceptsReturn="True" TextWrapping="Wrap"
+                         VerticalScrollBarVisibility="Auto" Padding="10" BorderThickness="1" FontSize="12.5"/>
+            </DockPanel>
+        </Grid>
+    </DockPanel>
+</Window>
