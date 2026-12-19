@@ -125,17 +125,20 @@ public partial class MainWindow
         try
         {
             var creds = await Task.Run(() => jarvisStore.Load(account.Id));
-            var lang = LanguageHelper.ToBrowserLocaleTag(Strings.CurrentPreference);
+            var lang = FingerprintProfile.ResolveEffectiveAcceptLanguage(account.FpLanguage, Strings.CurrentPreference);
+            var ua = fingerprintIsolationEnabled
+                ? FingerprintProfile.Resolve(account.Id, account.FpSeed, null, account.FpTimezone, account.FpLanguage, true).UserAgent
+                : JarvisFsClient.DefaultUserAgent;
             var nativeChannel = creds.HasNativeNoise
                 ? new HatchNativeChannel(
                     creds.HasValidBaseUrl ? creds.BaseUrl : "https://hatch.metaaivm.com/",
-                    creds.VmHost, creds.EffectiveNoiseJwt, JarvisFsClient.DefaultUserAgent,
+                    creds.VmHost, creds.EffectiveNoiseJwt, ua,
                     creds.VmId, creds.NotaryToken, account.Proxy, lang)
                 : null;
             JarvisFsClient? httpClient = null;
             if (creds.IsReady)
             {
-                try { httpClient = new JarvisFsClient(creds.BaseUrl, creds.Jwt, null, account.Proxy, null, lang); }
+                try { httpClient = new JarvisFsClient(creds.BaseUrl, creds.Jwt, null, account.Proxy, ua, lang); }
                 catch { }
             }
 
@@ -248,7 +251,12 @@ public partial class MainWindow
     private void OpenFileManagerForAccount(Account account)
     {
         if (closing) return;
-        var win = new FileManagerWindow(account, jarvisStore, () => store.GetDownloadDirectory(), palette)
+        var win = new FileManagerWindow(
+            account,
+            jarvisStore,
+            () => store.GetDownloadDirectory(),
+            palette,
+            () => fingerprintIsolationEnabled)
         {
             Owner = this,
         };

@@ -19,6 +19,7 @@ public partial class FileManagerWindow : Window
     private readonly Account account;
     private readonly JarvisSessionStore jarvisStore;
     private readonly Func<string> getDownloadDirectory;
+    private readonly Func<bool> isFingerprintIsolationEnabled;
     private readonly ThemePalette palette;
     private readonly CancellationTokenSource lifetime = new();
     private readonly List<JarvisFsClient.FsEntry> allEntries = new();
@@ -29,12 +30,14 @@ public partial class FileManagerWindow : Window
         Account account,
         JarvisSessionStore jarvisStore,
         Func<string> getDownloadDirectory,
-        ThemePalette palette)
+        ThemePalette palette,
+        Func<bool>? isFingerprintIsolationEnabled = null)
     {
         InitializeComponent();
         this.account = account;
         this.jarvisStore = jarvisStore;
         this.getDownloadDirectory = getDownloadDirectory;
+        this.isFingerprintIsolationEnabled = isFingerprintIsolationEnabled ?? (() => false);
         this.palette = palette;
 
         Title = $"系统文件管理 · {account.Name}";
@@ -123,30 +126,42 @@ public partial class FileManagerWindow : Window
         }
     }
 
+    private string ResolveRequestUserAgent()
+        => isFingerprintIsolationEnabled()
+            ? FingerprintProfile.Resolve(account.Id, account.FpSeed, null, account.FpTimezone, account.FpLanguage, true).UserAgent
+            : JarvisFsClient.DefaultUserAgent;
+
+    private string ResolveRequestAcceptLanguage()
+        => FingerprintProfile.ResolveEffectiveAcceptLanguage(account.FpLanguage, Strings.CurrentPreference);
+
     private HatchNativeChannel? BuildNativeChannel()
     {
         var creds = jarvisStore.Load(account.Id);
         if (!creds.HasNativeNoise) return null;
-        var lang = LanguageHelper.ToBrowserLocaleTag(Strings.CurrentPreference);
         return new HatchNativeChannel(
             creds.HasValidBaseUrl ? creds.BaseUrl : "https://hatch.metaaivm.com/",
             creds.VmHost,
             creds.EffectiveNoiseJwt,
-            JarvisFsClient.DefaultUserAgent,
+            ResolveRequestUserAgent(),
             creds.VmId,
             creds.NotaryToken,
             account.Proxy,
-            lang);
+            ResolveRequestAcceptLanguage());
     }
 
     private JarvisFsClient? BuildHttpClient(string rawBase, string jwt)
     {
         if (!JarvisFsClient.IsValidFsBaseUrl(rawBase) || string.IsNullOrWhiteSpace(jwt))
             return null;
-        var lang = LanguageHelper.ToBrowserLocaleTag(Strings.CurrentPreference);
         try
         {
-            return new JarvisFsClient(rawBase, jwt, cookie: null, rawProxy: account.Proxy, acceptLanguage: lang);
+            return new JarvisFsClient(
+                rawBase,
+                jwt,
+                cookie: null,
+                rawProxy: account.Proxy,
+                userAgent: ResolveRequestUserAgent(),
+                acceptLanguage: ResolveRequestAcceptLanguage());
         }
         catch
         {
@@ -701,7 +716,10 @@ public partial class FileManagerWindow : Window
     private void ShowChatStreamFrame(JarvisFsClient.FsEntry entry)
     {
         var text = PromptTextDialog("生成 chat.stream 帧", "附带对话内容（可留空）：", "") ?? "";
-        var lang = LanguageHelper.ToBrowserLocaleTag(Strings.CurrentPreference);
+        var acctLang = FingerprintProfile.NormalizeLanguage(account.FpLanguage);
+        var lang = !string.IsNullOrEmpty(acctLang)
+            ? acctLang
+            : LanguageHelper.ToBrowserLocaleTag(Strings.CurrentPreference);
         var json = JarvisFsClient.BuildChatStreamFrame(
             text,
             [new JarvisFsClient.AttachmentResult(entry.Path, "application/octet-stream", entry.Name, entry.Size)],

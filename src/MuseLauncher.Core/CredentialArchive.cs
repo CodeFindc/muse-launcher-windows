@@ -127,6 +127,9 @@ public static class CredentialArchive
             CheckText(account.Name, 1024);
             CheckText(account.Avatar, 128);
             CheckText(account.Proxy, 8192);
+            CheckText(account.FpSeed, 128);
+            CheckText(account.FpTimezone, 128);
+            CheckText(account.FpLanguage, 64);
             try { _ = ProxyConfiguration.Parse(account.Proxy); }
             catch (Exception ex) when (ex is FormatException or ArgumentException)
             {
@@ -302,7 +305,9 @@ public static class CredentialArchive
     // Read the schema directly instead of deserializing unchecked lists/base64 or accepting last-key-wins JSON.
     private static readonly string[] BundleFields = ["Version", "CreatedUtc", "Accounts"];
     private static readonly string[] AccountFields =
-        ["Name", "Avatar", "Proxy", "ForceProxy", "Tags", "AvatarImage", "AvatarExtension", "CookiesCaptured", "Cookies"];
+        ["Name", "Avatar", "Proxy", "ForceProxy", "Tags", "AvatarImage", "AvatarExtension", "CookiesCaptured", "Cookies",
+         "FpSeed", "FpTimezone", "FpLanguage"];
+    private const int RequiredAccountFieldMask = (1 << 9) - 1;
     private static readonly string[] CookieFields =
         ["Name", "Value", "Domain", "Path", "IsSecure", "IsHttpOnly", "IsSession", "SameSite", "ExpiresUnixSeconds"];
 
@@ -398,10 +403,13 @@ public static class CredentialArchive
                     }
                     Require(ref reader, JsonTokenType.EndArray);
                     break;
+                case 9: account.FpSeed = Text(ref reader, 128); break;
+                case 10: account.FpTimezone = Text(ref reader, 128); break;
+                case 11: account.FpLanguage = Text(ref reader, 64); break;
             }
         }
         Require(ref reader, JsonTokenType.EndObject);
-        if (seen != (1 << AccountFields.Length) - 1) throw InvalidContent();
+        if ((seen & RequiredAccountFieldMask) != RequiredAccountFieldMask) throw InvalidContent();
         return account;
     }
 

@@ -150,6 +150,20 @@
             </StackPanel>
         </Border>
 
+        <!-- 设备指纹与环境隔离 -->
+        <Border x:Name="CardFingerprint" Background="#151A22" CornerRadius="10" Padding="14,11" Margin="0,0,0,10">
+            <DockPanel LastChildFill="True">
+                <Button x:Name="BtnFingerprintToggle" DockPanel.Dock="Right" Content="已关闭" Style="{StaticResource SmallBtn}"
+                        VerticalAlignment="Center" Click="OnFingerprintToggleClick"/>
+                <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock x:Name="LblFingerprint" Text="设备指纹与环境隔离" Style="{StaticResource SectionTitle}"/>
+                    <TextBlock x:Name="SubFingerprint"
+                               Text="每号独立固定 Windows Chrome UA / Sec-CH-UA、核数与内存、Canvas / WebAudio 噪声及 WebRTC 防 IP 泄露；各号时区与语言可在账号配置中随时单独指定。"
+                               Foreground="#8A9099" FontSize="11" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
         <!-- 下载目录 -->
         <Border x:Name="CardDownload" Background="#151A22" CornerRadius="10" Padding="14,11" Margin="0,0,0,10">
             <DockPanel LastChildFill="True">

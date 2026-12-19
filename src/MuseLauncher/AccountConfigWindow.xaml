@@ -1,10 +1,13 @@
 <Window x:Class="MuseLauncher.AccountConfigWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="账号配置" Width="480" SizeToContent="Height"
+        Title="账号配置" Width="500" SizeToContent="Height" MaxHeight="760"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         Background="#121419" WindowStyle="SingleBorderWindow">
     <Window.Resources>
+        <SolidColorBrush x:Key="ComboPopupBg" Color="#151A22"/>
+        <SolidColorBrush x:Key="ComboItemHoverBg" Color="#242C3A"/>
+        <SolidColorBrush x:Key="ComboItemText" Color="#E9EBEE"/>
         <Style x:Key="SmallBtn" TargetType="Button">
             <Setter Property="Foreground" Value="#E9EBEE"/>
             <Setter Property="FontSize" Value="12"/>
@@ -45,8 +48,100 @@
             <Setter Property="FontSize" Value="13.5"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
         </Style>
+        <Style x:Key="FieldCombo" TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#E9EBEE"/>
+            <Setter Property="Background" Value="#0F1114"/>
+            <Setter Property="BorderBrush" Value="#23262D"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,7"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="SnapsToDevicePixels" Value="True"/>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Foreground" Value="{DynamicResource ComboItemText}"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Padding" Value="10,7"/>
+                        <Setter Property="Cursor" Value="Hand"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ComboBoxItem">
+                                    <Border x:Name="itemBd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsHighlighted" Value="True">
+                                            <Setter TargetName="itemBd" Property="Background" Value="{DynamicResource ComboItemHoverBg}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="itemBd" Property="Background" Value="{DynamicResource ComboItemHoverBg}"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton x:Name="ToggleButton"
+                                          Focusable="False"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                          ClickMode="Press"
+                                          Cursor="Hand">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                BorderThickness="1" CornerRadius="6">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="26"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="1" Text="▾"
+                                                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                           Opacity="0.72" FontSize="12"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Grid>
+                                        </Border>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter x:Name="ContentSite"
+                                              IsHitTestVisible="False"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="10,7,28,7"
+                                              VerticalAlignment="Center"
+                                              HorizontalAlignment="Left"/>
+                            <Popup x:Name="Popup"
+                                   Placement="Bottom"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True"
+                                   Focusable="False"
+                                   PopupAnimation="Slide">
+                                <Border Background="{DynamicResource ComboPopupBg}"
+                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                        BorderThickness="1" CornerRadius="8"
+                                        MinWidth="{TemplateBinding ActualWidth}"
+                                        MaxHeight="240" Margin="0,4,0,0">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </Window.Resources>
 
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
     <StackPanel x:Name="RootPanel" Margin="18,16,18,16">
         <!-- 头像 -->
         <TextBlock x:Name="LblAvatar" Text="头像" Style="{StaticResource FieldLabel}"/>
@@ -100,6 +195,47 @@
         <TextBlock x:Name="HintProxy2" Text="示例：http://用户名:密码@host:端口；特殊字符请百分号编码。HTTPS 上游验证证书；SOCKS5 由桥接完成真实认证。"
                    Foreground="#6F7680" FontSize="11" Margin="0,3,0,0" TextWrapping="Wrap"/>
 
+        <!-- 时区、语言与指纹隔离 -->
+        <StackPanel x:Name="FingerprintSection" Margin="0,14,0,0">
+            <DockPanel LastChildFill="False">
+                <TextBlock x:Name="LblFingerprint" Text="时区、语言与指纹隔离" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="FpGlobalStateBadge" DockPanel.Dock="Right" Text=""
+                           Foreground="#8A9099" FontSize="11" VerticalAlignment="Center"/>
+            </DockPanel>
+            <Grid Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0">
+                    <TextBlock x:Name="LblTimezone" Text="时区" Foreground="#8A9099" FontSize="11.5" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="TimezoneCombo" Style="{StaticResource FieldCombo}" DisplayMemberPath="Label"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                    <TextBlock x:Name="LblAccountLang" Text="浏览器语言" Foreground="#8A9099" FontSize="11.5" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="AccountLangCombo" Style="{StaticResource FieldCombo}" DisplayMemberPath="Label"/>
+                </StackPanel>
+            </Grid>
+            <Border x:Name="FpInfoCard" Background="#151A22" BorderBrush="#23262D" BorderThickness="1"
+                    CornerRadius="8" Padding="10,8" Margin="0,8,0,0">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="GeoMatchBtn" Content="按代理匹配" Style="{StaticResource SmallBtn}"
+                                Padding="10,5" FontSize="11.5" Click="OnGeoMatchClick"/>
+                        <Button x:Name="RerollSeedBtn" Content="换种子" Style="{StaticResource SmallBtn}"
+                                Padding="10,5" FontSize="11.5" Margin="6,0,0,0" Click="OnRerollSeedClick"/>
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,8,0">
+                        <TextBlock x:Name="TvFpSummary" Text="Windows 11 x64" Foreground="#E9EBEE"
+                                   FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TvFpHint" Text="修改时区/语言/种子保存后自动重建本号浏览器环境"
+                                   Foreground="#8A9099" FontSize="10.5" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </StackPanel>
+
         <!-- 标签 -->
         <TextBlock x:Name="LblTags" Text="标签" Style="{StaticResource FieldLabel}" Margin="0,14,0,0"/>
         <TextBox x:Name="TagsInput" Style="{StaticResource FieldInput}" Margin="0,8,0,0"/>
@@ -116,4 +252,5 @@
                     Click="OnCancelClick"/>
         </DockPanel>
     </StackPanel>
+    </ScrollViewer>
 </Window>

@@ -3,7 +3,9 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 using MuseLauncher.Core;
@@ -24,11 +26,15 @@ public partial class AccountConfigWindow : Window
     private readonly Action<MergedAccountPool, bool>? savePool;
     private readonly ThemePalette palette;
     private readonly CancellationTokenSource lifetime = new();
+    private sealed record ComboChoice(string Value, string Label);
+
     private bool testing;
     private bool detecting;
+    private bool geoMatching;
     private string avatarImagePath = "";
     private string selectedProxySubId = "";
     private string selectedProxyNodeName = "";
+    private string draftFpSeed = "";
     private bool updatingProxyProgrammatically;
     private readonly ProxySubscriptionStore subStore = ProxySubscriptionDialogs.CreateDefaultStore();
     private readonly AccountsStore? accountsStore;
@@ -59,6 +65,9 @@ public partial class AccountConfigWindow : Window
         updatingProxyProgrammatically = false;
         UpdateProxyNodeBadge();
         ForceProxyCheck.IsChecked = account.ForceProxy;
+        draftFpSeed = string.IsNullOrWhiteSpace(account.FpSeed) ? FingerprintProfile.GenerateSeed() : account.FpSeed.Trim();
+        PopulateFingerprintChoices(account.FpTimezone, account.FpLanguage);
+        RefreshFingerprintSummary();
         TagsInput.Text = string.Join(", ", account.Tags);
         UpdateTile();
         Loaded += (_, _) => NameInput.Focus();
@@ -96,6 +105,7 @@ public partial class AccountConfigWindow : Window
         updatingProxyProgrammatically = false;
         UpdateProxyNodeBadge();
         ForceProxyCheck.IsChecked = initForce;
+        FingerprintSection.Visibility = Visibility.Collapsed;
         TagsInput.Text = string.Join(", ", pool.Tags);
         UpdateTile();
         Loaded += (_, _) => NameInput.Focus();
@@ -119,6 +129,17 @@ public partial class AccountConfigWindow : Window
         HintProxy2.Text = Strings.ConfigProxyHint2;
         LblTags.Text = Strings.ConfigTags;
         HintTags.Text = Strings.ConfigTagsFullHint;
+        LblFingerprint.Text = Strings.IsChinese ? "时区、语言与指纹隔离" : "Timezone, Language & Fingerprint";
+        LblTimezone.Text = Strings.IsChinese ? "时区" : "Timezone";
+        LblAccountLang.Text = Strings.IsChinese ? "浏览器语言" : "Browser Language";
+        GeoMatchBtn.Content = Strings.IsChinese ? "按代理匹配" : "Match IP";
+        GeoMatchBtn.ToolTip = Strings.IsChinese
+            ? "严格通过当前填写的代理检测出口国家与时区，自动填入时区与语言"
+            : "Detect exit timezone and language strictly via the entered proxy";
+        RerollSeedBtn.Content = Strings.IsChinese ? "换种子" : "New Seed";
+        TvFpHint.Text = Strings.IsChinese
+            ? "修改时区 / 语言 / 种子后保存将自动重建本号浏览器环境"
+            : "Saving timezone, language, or seed changes rebuilds this account's browser";
         ShortcutBtn.Content = Strings.ConfigShortcutBtn;
         ShortcutBtn.ToolTip = Strings.ConfigShortcutTooltip;
         SaveBtn.Content = Strings.ConfigSave;
@@ -130,11 +151,17 @@ public partial class AccountConfigWindow : Window
         Background = palette.DrawerBg;
         TilePreview.Background = palette.TileBg;
         TileText.Foreground = palette.Accent;
-        foreach (var label in new[] { LblAvatar, LblName, LblProxy, LblTags })
+        Resources["ComboPopupBg"] = palette.CardBg;
+        Resources["ComboItemHoverBg"] = palette.RowActiveBg;
+        Resources["ComboItemText"] = palette.Foreground;
+        foreach (var label in new[] { LblAvatar, LblName, LblProxy, LblFingerprint, LblTags })
             label.Foreground = palette.Foreground;
-        foreach (var hint in new[] { HintAvatar, HintProxy1, HintProxy2, HintTags, TestStatus })
+        foreach (var hint in new[] { HintAvatar, HintProxy1, HintProxy2, HintTags, TestStatus, LblTimezone, LblAccountLang, TvFpHint })
             hint.Foreground = palette.MutedText;
         ForceProxyCheck.Foreground = palette.SecondaryText;
+        FpInfoCard.Background = palette.CardBg;
+        FpInfoCard.BorderBrush = palette.BorderBrush;
+        TvFpSummary.Foreground = palette.Foreground;
 
         foreach (var input in new[] { AvatarInput, NameInput, ProxyInput, TagsInput })
         {
@@ -143,12 +170,162 @@ public partial class AccountConfigWindow : Window
             input.Background = palette.InputBg;
             input.BorderBrush = palette.BorderBrush;
         }
-        foreach (var btn in new[] { UploadAvatarBtn, ClearAvatarBtn, PickNodeBtn, DetectBtn, TestBtn, ShortcutBtn, CancelBtn })
+        foreach (var combo in new[] { TimezoneCombo, AccountLangCombo })
+        {
+            combo.Foreground = palette.Foreground;
+            combo.Background = palette.InputBg;
+            combo.BorderBrush = palette.BorderBrush;
+        }
+        foreach (var btn in new[] { UploadAvatarBtn, ClearAvatarBtn, PickNodeBtn, DetectBtn, TestBtn, GeoMatchBtn, RerollSeedBtn, ShortcutBtn, CancelBtn })
         {
             btn.Background = palette.ButtonBg;
             btn.Foreground = palette.Foreground;
         }
         SaveBtn.Background = palette.Accent;
+        RefreshFingerprintSummary();
+    }
+
+    private void PopulateFingerprintChoices(string? currentTz, string? currentLang)
+    {
+        var normTz = FingerprintProfile.NormalizeTimezone(currentTz);
+        var tzItems = FingerprintProfile.TimezoneOptions
+            .Select(o => new ComboChoice(o.Value, o.Label(Strings.IsChinese)))
+            .ToList();
+        if (!string.IsNullOrEmpty(normTz) && !tzItems.Any(i => string.Equals(i.Value, normTz, StringComparison.Ordinal)))
+            tzItems.Add(new ComboChoice(normTz, normTz));
+        TimezoneCombo.ItemsSource = tzItems;
+        TimezoneCombo.SelectedItem = tzItems.FirstOrDefault(i => string.Equals(i.Value, normTz, StringComparison.Ordinal)) ?? tzItems[0];
+
+        var normLang = FingerprintProfile.NormalizeLanguage(currentLang);
+        var langItems = FingerprintProfile.LanguageOptions
+            .Select(o => new ComboChoice(o.Value, o.Label(Strings.IsChinese)))
+            .ToList();
+        if (!string.IsNullOrEmpty(normLang) && !langItems.Any(i => string.Equals(i.Value, normLang, StringComparison.OrdinalIgnoreCase)))
+            langItems.Add(new ComboChoice(normLang, normLang));
+        AccountLangCombo.ItemsSource = langItems;
+        AccountLangCombo.SelectedItem = langItems.FirstOrDefault(i => string.Equals(i.Value, normLang, StringComparison.OrdinalIgnoreCase)) ?? langItems[0];
+    }
+
+    private void RefreshFingerprintSummary()
+    {
+        if (TvFpSummary == null || originalPool != null) return;
+        var globalOn = accountsStore?.IsFingerprintIsolationEnabled() == true;
+        var fp = FingerprintProfile.Resolve(accountId, draftFpSeed, null, SelectedTimezone(), SelectedLanguage(), globalOn);
+        TvFpSummary.Text = fp.SummaryText(Strings.IsChinese);
+        FpGlobalStateBadge.Text = globalOn
+            ? (Strings.IsChinese ? "全局设备指纹：已开启" : "Global FP: ON")
+            : (Strings.IsChinese ? "全局设备指纹：关闭（仅时区/语言生效）" : "Global FP: OFF (TZ/Lang only)");
+        FpGlobalStateBadge.Foreground = globalOn ? palette.Accent : palette.MutedText;
+    }
+
+    private string SelectedTimezone()
+        => (TimezoneCombo.SelectedItem as ComboChoice)?.Value ?? "";
+
+    private string SelectedLanguage()
+        => (AccountLangCombo.SelectedItem as ComboChoice)?.Value ?? "";
+
+    private void OnRerollSeedClick(object sender, RoutedEventArgs e)
+    {
+        draftFpSeed = FingerprintProfile.GenerateSeed();
+        RefreshFingerprintSummary();
+        TestStatus.Text = Strings.IsChinese
+            ? $"已生成新指纹种子 #{draftFpSeed[..8]}"
+            : $"New fingerprint seed #{draftFpSeed[..8]}";
+    }
+
+    private async void OnGeoMatchClick(object sender, RoutedEventArgs e)
+    {
+        if (geoMatching) return;
+        var rawProxy = ProxyInput.Text.Trim();
+        if (string.IsNullOrEmpty(rawProxy))
+        {
+            TestStatus.Text = Strings.IsChinese
+                ? "请先填写代理地址，再按代理出口 IP 匹配时区与语言"
+                : "Enter a proxy address first to match its exit timezone & language";
+            return;
+        }
+        geoMatching = true;
+        GeoMatchBtn.IsEnabled = false;
+        TestStatus.Text = Strings.IsChinese ? "正在通过代理查询出口时区..." : "Detecting proxy exit timezone...";
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        try
+        {
+            await using var lease = await ProxyTransportLease.AcquireAsync(rawProxy, timeout.Token);
+            using var http = lease.CreateHttpClient(TimeSpan.FromSeconds(10));
+            http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", JarvisFsClient.DefaultUserAgent);
+
+            string? tz = null;
+            string? cc = null;
+            try
+            {
+                using var resp = await http.GetAsync("https://ipwho.is/", timeout.Token);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var body = await resp.Content.ReadAsStringAsync(timeout.Token);
+                    using var doc = JsonDocument.Parse(body);
+                    var root = doc.RootElement;
+                    if (!root.TryGetProperty("success", out var okEl) || okEl.ValueKind != JsonValueKind.False)
+                    {
+                        if (root.TryGetProperty("country_code", out var ccEl) && ccEl.ValueKind == JsonValueKind.String)
+                            cc = ccEl.GetString();
+                        if (root.TryGetProperty("timezone", out var tzObj) && tzObj.ValueKind == JsonValueKind.Object
+                            && tzObj.TryGetProperty("id", out var tzIdEl) && tzIdEl.ValueKind == JsonValueKind.String)
+                            tz = tzIdEl.GetString();
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { }
+
+            if (string.IsNullOrEmpty(tz))
+            {
+                using var resp2 = await http.GetAsync("https://ipapi.co/json/", timeout.Token);
+                if (resp2.IsSuccessStatusCode)
+                {
+                    var body2 = await resp2.Content.ReadAsStringAsync(timeout.Token);
+                    using var doc2 = JsonDocument.Parse(body2);
+                    var root2 = doc2.RootElement;
+                    if (root2.TryGetProperty("timezone", out var tzEl2) && tzEl2.ValueKind == JsonValueKind.String)
+                        tz = tzEl2.GetString();
+                    if (string.IsNullOrEmpty(cc) && root2.TryGetProperty("country_code", out var ccEl2) && ccEl2.ValueKind == JsonValueKind.String)
+                        cc = ccEl2.GetString();
+                }
+            }
+
+            if (lifetime.IsCancellationRequested) return;
+            var (fallbackTz, guessedLang) = FingerprintProfile.GuessRegionFromCountryCode(cc);
+            var finalTz = FingerprintProfile.IsValidTimezone(tz) ? tz!.Trim() : fallbackTz;
+            var finalLang = !string.IsNullOrEmpty(guessedLang) ? guessedLang : SelectedLanguage();
+
+            if (string.IsNullOrEmpty(finalTz) && string.IsNullOrEmpty(finalLang))
+            {
+                TestStatus.Text = Strings.IsChinese ? "未识别到代理出口地区" : "Could not detect proxy exit region";
+                return;
+            }
+
+            PopulateFingerprintChoices(
+                !string.IsNullOrEmpty(finalTz) ? finalTz : SelectedTimezone(),
+                !string.IsNullOrEmpty(finalLang) ? finalLang : SelectedLanguage());
+            RefreshFingerprintSummary();
+            TestStatus.Text = Strings.IsChinese
+                ? $"已匹配出口({cc ?? "?"})：{(string.IsNullOrEmpty(finalTz) ? "保持" : finalTz)} · {(string.IsNullOrEmpty(finalLang) ? "保持" : finalLang)}"
+                : $"Matched ({cc ?? "?"}): {finalTz} · {finalLang}";
+        }
+        catch (OperationCanceledException)
+        {
+            if (!lifetime.IsCancellationRequested) TestStatus.Text = Strings.ConfigProxyTimeout;
+        }
+        catch (Exception ex)
+        {
+            if (!lifetime.IsCancellationRequested)
+                TestStatus.Text = Strings.IsChinese ? "出口地区匹配失败（已阻断直连）" : "Region match failed (direct blocked)";
+            Log.I("MuseFp", "geo match failed: " + ex.GetType().Name);
+        }
+        finally
+        {
+            geoMatching = false;
+            if (!lifetime.IsCancellationRequested) GeoMatchBtn.IsEnabled = true;
+        }
     }
 
     private static string LimitText(string text, int length)
@@ -363,10 +540,18 @@ public partial class AccountConfigWindow : Window
             draft.ProxySubId = selectedProxySubId;
             draft.ProxyNodeName = selectedProxyNodeName;
             draft.ForceProxy = forceProxy;
+            draft.FpSeed = draftFpSeed;
+            draft.FpTimezone = FingerprintProfile.NormalizeTimezone(SelectedTimezone());
+            draft.FpLanguage = FingerprintProfile.NormalizeLanguage(SelectedLanguage());
             draft.Tags = tags;
 
-            // 账密与用户名中的 country/session 同样属于生效配置，不能只比较网关地址。
-            ProxyChanged = draft.Proxy != original.Proxy || draft.ForceProxy != original.ForceProxy;
+            // 账密与用户名中的 country/session 以及时区/语言/指纹种子均属于浏览器环境快照，生效配置变化时重建环境。
+            var fpGlobalOn = accountsStore?.IsFingerprintIsolationEnabled() == true;
+            ProxyChanged = draft.Proxy != original.Proxy
+                || draft.ForceProxy != original.ForceProxy
+                || (fpGlobalOn && draft.FpSeed != original.FpSeed)
+                || draft.FpTimezone != original.FpTimezone
+                || draft.FpLanguage != original.FpLanguage;
             draft.AvatarImage = StoreAvatarImage(original.AvatarImage, accountId.ToString(), out createdAvatar);
             save!(draft);
 

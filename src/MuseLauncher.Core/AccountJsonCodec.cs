@@ -35,6 +35,14 @@ public static class AccountJsonCodec
                 entry["proxySubId"] = account.ProxySubId.Trim();
             if (!string.IsNullOrWhiteSpace(account.ProxyNodeName))
                 entry["proxyNodeName"] = account.ProxyNodeName.Trim();
+            if (!string.IsNullOrWhiteSpace(account.FpSeed))
+                entry["fpSeed"] = account.FpSeed.Trim();
+            var normTz = FingerprintProfile.NormalizeTimezone(account.FpTimezone);
+            if (!string.IsNullOrEmpty(normTz))
+                entry["fpTimezone"] = normTz;
+            var normLang = FingerprintProfile.NormalizeLanguage(account.FpLanguage);
+            if (!string.IsNullOrEmpty(normLang))
+                entry["fpLanguage"] = normLang;
             output.Add(entry);
         }
         return JsonSerializer.Serialize(output, WriteOptions);
@@ -78,6 +86,12 @@ public static class AccountJsonCodec
                         account.ProxyNodeName = proxyNodeName.GetString() ?? "";
                     if (item.TryGetProperty("forceProxy", out var force) && force.ValueKind == JsonValueKind.True)
                         account.ForceProxy = true;
+                    if (item.TryGetProperty("fpSeed", out var fpSeed) && fpSeed.ValueKind == JsonValueKind.String)
+                        account.FpSeed = (fpSeed.GetString() ?? "").Trim();
+                    if (item.TryGetProperty("fpTimezone", out var fpTz) && fpTz.ValueKind == JsonValueKind.String)
+                        account.FpTimezone = FingerprintProfile.NormalizeTimezone(fpTz.GetString());
+                    if (item.TryGetProperty("fpLanguage", out var fpLang) && fpLang.ValueKind == JsonValueKind.String)
+                        account.FpLanguage = FingerprintProfile.NormalizeLanguage(fpLang.GetString());
                     if (item.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array)
                     {
                         foreach (var tag in tags.EnumerateArray())

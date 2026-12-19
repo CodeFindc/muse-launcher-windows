@@ -14,6 +14,9 @@ public sealed class CredentialAccount
     public string Avatar { get; set; } = "m";
     public string Proxy { get; set; } = "";
     public bool ForceProxy { get; set; }
+    public string FpSeed { get; set; } = "";
+    public string FpTimezone { get; set; } = "";
+    public string FpLanguage { get; set; } = "";
     public List<string> Tags { get; set; } = new();
     public byte[]? AvatarImage { get; set; }
     public string AvatarExtension { get; set; } = "";

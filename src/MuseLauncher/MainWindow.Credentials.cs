@@ -113,7 +113,9 @@ public partial class MainWindow
                 var item = new CredentialAccount
                 {
                     Name = account.Name, Avatar = account.Avatar, Proxy = account.Proxy,
-                    ForceProxy = account.ForceProxy, Tags = new(account.Tags),
+                    ForceProxy = account.ForceProxy,
+                    FpSeed = account.FpSeed, FpTimezone = account.FpTimezone, FpLanguage = account.FpLanguage,
+                    Tags = new(account.Tags),
                 };
                 if (account.AvatarImage.Length > 0)
                 {
@@ -236,7 +238,9 @@ public partial class MainWindow
             progress.Report(Strings.CredAppending);
             var drafts = bundle.Accounts.Select(item => new Account(1, item.Name)
             {
-                Avatar = item.Avatar, Proxy = item.Proxy, ForceProxy = item.ForceProxy, Tags = new(item.Tags),
+                Avatar = item.Avatar, Proxy = item.Proxy, ForceProxy = item.ForceProxy,
+                FpSeed = item.FpSeed, FpTimezone = item.FpTimezone, FpLanguage = item.FpLanguage,
+                Tags = new(item.Tags),
             }).ToArray();
             progress.Report(Strings.CredPreparing);
             var createdProfiles = new List<string>();

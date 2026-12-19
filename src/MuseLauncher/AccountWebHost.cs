@@ -48,10 +48,18 @@ public sealed class AccountWebHost : IAsyncDisposable
     private string[]? pendingSharedFeedFiles;
     private CancellationTokenSource? pendingSharedFeedCts;
     private CoreWebView2DevToolsProtocolEventReceiver? fileChooserReceiver;
+    private FingerprintProfile? fingerprintProfile;
+    private string? realBrowserUserAgent;
+    private bool blockWebRtcLeak;
+    private bool hasPlainHttpProxy;
 
     public long AccountId { get; }
     public WebView2 Control { get; }
     internal CoreWebView2Environment? WebViewEnvironment => environment;
+    internal FingerprintProfile? Fingerprint => fingerprintProfile;
+    internal string? RealBrowserUserAgent => realBrowserUserAgent;
+    internal bool BlockWebRtcLeak => blockWebRtcLeak;
+    internal bool HasPlainHttpProxy => hasPlainHttpProxy;
     public bool Loaded { get; private set; }
     public bool Errored { get; private set; }
     public string? ErrorMessage { get; private set; }
@@ -156,17 +164,28 @@ public sealed class AccountWebHost : IAsyncDisposable
                 host.proxyBridge = await LoopbackProxyBridge.StartAsync(proxy, cancellationToken);
 
             var arguments = new List<string>();
+            var hasProxy = host.singBoxBridge != null || host.proxyBridge != null;
+            var isPlainHttpProxy = host.proxyBridge != null && proxy != null
+                && proxy.Protocol is ProxyProtocol.Http or ProxyProtocol.Https;
+            var shouldBlockWebRtc = hasProxy || configuration.FingerprintIsolationEnabled;
             if (host.singBoxBridge != null)
                 arguments.Add("--proxy-server=" + host.singBoxBridge.Address.GetLeftPart(UriPartial.Authority));
             else if (host.proxyBridge != null)
                 arguments.Add("--proxy-server=" + host.proxyBridge.Address.GetLeftPart(UriPartial.Authority));
             if (configuration.ForceProxy)
                 arguments.Add("--proxy-bypass-list=<-loopback>");
+            if (shouldBlockWebRtc)
+                arguments.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+
+            var normLang = FingerprintProfile.NormalizeLanguage(configuration.FpLanguage);
+            var envLanguage = !string.IsNullOrEmpty(normLang)
+                ? normLang
+                : LanguageHelper.ToBrowserLocaleTag(Strings.CurrentPreference);
 
             var options = new CoreWebView2EnvironmentOptions(string.Join(" ", arguments))
             {
                 ExclusiveUserDataFolderAccess = true,
-                Language = LanguageHelper.ToBrowserLocaleTag(Strings.CurrentPreference),
+                Language = envLanguage,
             };
             host.environment = await CoreWebView2Environment.CreateAsync(null, profile, options);
             host.environment.BrowserProcessExited += host.OnBrowserProcessExited;
@@ -177,8 +196,25 @@ public sealed class AccountWebHost : IAsyncDisposable
             await control.EnsureCoreWebView2Async(host.environment);
             host.browserProcessId = (int)control.CoreWebView2.BrowserProcessId;
             cancellationToken.ThrowIfCancellationRequested();
+
+            var realUa = "";
+            try { realUa = control.CoreWebView2.Settings.UserAgent ?? ""; } catch { }
+            var fp = FingerprintProfile.Resolve(
+                accountId,
+                configuration.FpSeed,
+                realUa,
+                configuration.FpTimezone,
+                configuration.FpLanguage,
+                configuration.FingerprintIsolationEnabled);
+            host.fingerprintProfile = fp;
+            host.realBrowserUserAgent = realUa;
+            host.blockWebRtcLeak = shouldBlockWebRtc;
+            host.hasPlainHttpProxy = isPlainHttpProxy;
+
             try
             {
+                await ApplyFingerprintIsolationAsync(
+                    control.CoreWebView2, fp, realUa, shouldBlockWebRtc, isPlainHttpProxy);
                 await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     MergedPoolBridgeHelper.BuildEarlyNetworkSpyScript());
                 await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
@@ -190,7 +226,7 @@ public sealed class AccountWebHost : IAsyncDisposable
             host.AttachEvents();
             host.ApplyDownloadDirectory(downloadDirectory);
             await host.ApplyThemeAsync(isDarkTheme, syncDom: false);
-            Log.I("MuseWebview", $"created id={accountId} proxy={(isSingBox ? ProxyUriParser.SanitizeForLog(configuration.Proxy) : (proxy == null ? "system" : proxy.DisplayAddress))}");
+            Log.I("MuseWebview", $"created id={accountId} proxy={(isSingBox ? ProxyUriParser.SanitizeForLog(configuration.Proxy) : (proxy == null ? "system" : proxy.DisplayAddress))} tz={(string.IsNullOrEmpty(fp.Timezone) ? "sys" : fp.Timezone)} lang={(string.IsNullOrEmpty(fp.Language) ? "sys" : fp.Language)} fp={(fp.SpoofDevice ? fp.Seed : "off")}");
             return host;
         }
         catch
@@ -201,6 +237,87 @@ public sealed class AccountWebHost : IAsyncDisposable
             }
             await host.DisposeAsync();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// 在目标 CoreWebView2（主账号页或工具箱隔离内置浏览器）首次导航前施加完整隔离：
+    /// 1. CDP 原生时区覆盖（Emulation.setTimezoneOverride，V8/ICU 原生生效、全 Worker/iframe 一致）；
+    /// 2. CDP 原生区域设置覆盖（Emulation.setLocaleOverride）；
+    /// 3. CDP User-Agent + Sec-CH-UA* 高熵元数据 + Accept-Language 覆盖（Emulation.setUserAgentOverride）；
+    /// 4. 早期 DocumentCreated JS 注入（Canvas/Audio/Battery/硬件核数内存/NavigatorUAData/SpeechSynthesis/WebRTC/Worker/iframe + JS 时区兜底）。
+    /// </summary>
+    internal static async Task ApplyFingerprintIsolationAsync(
+        CoreWebView2 core,
+        FingerprintProfile? fp,
+        string? realBrowserUa,
+        bool blockWebRtcLeak,
+        bool hasPlainHttpProxy)
+    {
+        if (fp == null) return;
+
+        if (fp.SpoofDevice)
+        {
+            try { core.Settings.UserAgent = fp.UserAgent; } catch { }
+        }
+
+        var cdpTzApplied = false;
+        if (!string.IsNullOrEmpty(fp.Timezone))
+        {
+            try
+            {
+                var tzJson = JsonSerializer.Serialize(new { timezoneId = fp.Timezone });
+                var res = await core.CallDevToolsProtocolMethodAsync("Emulation.setTimezoneOverride", tzJson);
+                if (string.IsNullOrEmpty(res) || !res.Contains("\"error\"", StringComparison.OrdinalIgnoreCase))
+                    cdpTzApplied = true;
+            }
+            catch (Exception ex)
+            {
+                Log.I("MuseFp", $"CDP setTimezoneOverride fallback to JS: {ex.GetType().Name}");
+            }
+        }
+
+        if (!string.IsNullOrEmpty(fp.Language))
+        {
+            try
+            {
+                var locJson = JsonSerializer.Serialize(new { locale = fp.Language });
+                await core.CallDevToolsProtocolMethodAsync("Emulation.setLocaleOverride", locJson);
+            }
+            catch (Exception ex)
+            {
+                Log.I("MuseFp", $"CDP setLocaleOverride skipped: {ex.GetType().Name}");
+            }
+        }
+
+        var uaOverrideJson = fp.BuildCdpUserAgentOverrideParamsJson(realBrowserUa);
+        if (!string.IsNullOrEmpty(uaOverrideJson))
+        {
+            try
+            {
+                await core.CallDevToolsProtocolMethodAsync("Emulation.setUserAgentOverride", uaOverrideJson);
+            }
+            catch (Exception ex)
+            {
+                Log.I("MuseFp", $"CDP setUserAgentOverride skipped: {ex.GetType().Name}");
+            }
+        }
+
+        var fpScript = FingerprintProfile.BuildDocumentStartScript(
+            fp,
+            blockWebRtcLeak: blockWebRtcLeak,
+            hasPlainHttpProxy: hasPlainHttpProxy,
+            nativeCdpTzApplied: cdpTzApplied);
+        if (!string.IsNullOrEmpty(fpScript))
+        {
+            try
+            {
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(fpScript);
+            }
+            catch (Exception ex)
+            {
+                Log.I("MuseFp", $"AddScriptToExecuteOnDocumentCreated failed: {ex.GetType().Name}");
+            }
         }
     }
 

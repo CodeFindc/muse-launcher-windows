@@ -50,6 +50,7 @@ public partial class MainWindow : Window
     private bool isDarkTheme = true;
     private int autoApproveLevel;
     private bool taskBoardEnabled;
+    private bool fingerprintIsolationEnabled;
     private bool showingTaskTab;
     private bool taskListDirty = true;
     private ThemePalette palette = ThemePalette.Dark;
@@ -83,6 +84,7 @@ public partial class MainWindow : Window
         isDarkTheme = store.IsDarkTheme();
         autoApproveLevel = store.GetAutoApproveLevel();
         taskBoardEnabled = store.IsTaskBoardEnabled();
+        fingerprintIsolationEnabled = store.IsFingerprintIsolationEnabled();
         InitSharedSpace(dataDirectory != null ? Path.Combine(dataDirectory, "SharedSpace") : null);
         InitMergedPools(dataDirectory ?? appDir);
         InitJarvisAndToolbox(dataDirectory ?? appDir);
@@ -372,6 +374,7 @@ public partial class MainWindow : Window
         if (autoApproveLevel > AutoApproveHelper.LevelOff) parts.Add(Strings.F(nameof(Strings.GsBadgeApproveFmt), autoApproveLevel));
         if (taskBoardEnabled) parts.Add(Strings.GsBadgeTask);
         if (sharedSpaceEnabled) parts.Add(Strings.GsBadgeShared);
+        if (fingerprintIsolationEnabled) parts.Add(Strings.IsChinese ? "指纹" : "FP");
         if (parts.Count > 0)
         {
             GlobalSettingsBadge.Text = string.Join(" · ", parts);
@@ -675,6 +678,7 @@ public partial class MainWindow : Window
         if (closing) return;
         var hasUpdate = latestRelease != null
             && AppUpdateHelper.IsNewerVersion(latestRelease.VersionName, UpdateService.CurrentVersion);
+        var prevFingerprintIsolation = fingerprintIsolationEnabled;
         var dialog = new GlobalSettingsWindow(
             isDarkTheme,
             store.GetLanguage(),
@@ -695,9 +699,60 @@ public partial class MainWindow : Window
             resetDownloadDir: ResetDownloadDirectory,
             openCredentials: () => OnCredentialsClick(this, new RoutedEventArgs()),
             checkUpdate: () => OnCheckUpdateClick(this, new RoutedEventArgs()),
-            openSubscriptions: () => OpenSubscriptionsDialog())
+            openSubscriptions: () => OpenSubscriptionsDialog(),
+            fingerprintIsolationEnabled: fingerprintIsolationEnabled,
+            toggleFingerprintIsolation: ToggleFingerprintIsolation)
         { Owner = this };
         dialog.ShowDialog();
+        if (!closing && fingerprintIsolationEnabled != prevFingerprintIsolation)
+        {
+            Toast(fingerprintIsolationEnabled
+                ? (Strings.IsChinese ? "已开启设备指纹隔离，正在重建已加载账号环境" : "Fingerprint isolation enabled, rebuilding active sessions")
+                : (Strings.IsChinese ? "已关闭设备指纹隔离，正在重建已加载账号环境" : "Fingerprint isolation disabled, rebuilding active sessions"));
+            _ = RebuildActiveSessionsForFingerprintAsync();
+        }
+    }
+
+    private bool ToggleFingerprintIsolation()
+    {
+        if (closing) return fingerprintIsolationEnabled;
+        var next = !fingerprintIsolationEnabled;
+        try { store.SetFingerprintIsolationEnabled(next); }
+        catch (Exception ex)
+        {
+            ReportOperationFailure(Strings.IsChinese ? "保存设备指纹隔离设置失败" : "Failed to save fingerprint isolation setting", ex);
+            return fingerprintIsolationEnabled;
+        }
+        fingerprintIsolationEnabled = next;
+        UpdateGlobalSettingsBadge();
+        return fingerprintIsolationEnabled;
+    }
+
+    private async Task RebuildActiveSessionsForFingerprintAsync()
+    {
+        if (closing || credentialTransferBusy) return;
+        var current = store.GetCurrentId();
+        var aliveIds = sessions.Snapshot().Keys.ToArray();
+        if (aliveIds.Length == 0) return;
+        var rebuiltCurrent = false;
+        foreach (var id in aliveIds)
+        {
+            if (closing || credentialTransferBusy) break;
+            if (!changingAccounts.Add(id)) continue;
+            var isCur = store.GetCurrentId() == id;
+            if (isCur)
+            {
+                rebuiltCurrent = true;
+                transition?.Cancel();
+                viewState.Clear();
+                RefreshVisibleState();
+            }
+            try { await sessions.InvalidateAsync(id); }
+            catch { }
+            finally { changingAccounts.Remove(id); }
+        }
+        if (rebuiltCurrent && !closing && current > 0 && store.GetCurrentId() == current)
+            await SwitchTo(current, animate: true);
     }
 
     private void OpenSubscriptionsDialog()
@@ -1214,10 +1269,23 @@ public partial class MainWindow : Window
         _ = HideSplashAfterDelayAsync(id, version, SplashTimeoutMs);
         try
         {
+            if (fingerprintIsolationEnabled && string.IsNullOrWhiteSpace(account.FpSeed))
+            {
+                account.FpSeed = FingerprintProfile.GenerateSeed();
+                try { store.Update(account); } catch { }
+            }
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(transition.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var host = await sessions.ActivateAsync(id,
-                new BrowserSessionConfiguration(account.Proxy, account.ForceProxy, ProfilePath(id)), timeout.Token);
+                new BrowserSessionConfiguration(
+                    account.Proxy,
+                    account.ForceProxy,
+                    ProfilePath(id),
+                    account.FpSeed,
+                    account.FpTimezone,
+                    account.FpLanguage,
+                    fingerprintIsolationEnabled),
+                timeout.Token);
             if (!viewState.Matches(id, version) || closing || credentialTransferBusy) return;
             if (host == null)
             {
@@ -1608,6 +1676,17 @@ public partial class MainWindow : Window
         };
         status.Inlines.Add(new System.Windows.Documents.Run("● ") { Foreground = account.Logged ? palette.StatusLogged : palette.StatusOffline });
         status.Inlines.Add(account.Logged ? Strings.StatusLogged : Strings.StatusNotLogged);
+        var envBits = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(account.FpTimezone))
+        {
+            var slash = account.FpTimezone.LastIndexOf('/');
+            var city = slash >= 0 ? account.FpTimezone[(slash + 1)..] : account.FpTimezone;
+            envBits.Add(city.Replace('_', ' '));
+        }
+        if (!string.IsNullOrWhiteSpace(account.FpLanguage))
+            envBits.Add(account.FpLanguage);
+        if (envBits.Count > 0)
+            status.Inlines.Add(" · " + string.Join(" / ", envBits));
         info.Children.Add(status);
         dock.Children.Add(info);
         AttachAccountOrderHandlers(row, account);
@@ -1727,7 +1806,7 @@ public partial class MainWindow : Window
         if (account == null) return;
         try
         {
-            var window = new AccountConfigWindow(account, updated => store.Update(updated), avatarDirectory, palette) { Owner = this };
+            var window = new AccountConfigWindow(account, updated => store.Update(updated), avatarDirectory, palette, store) { Owner = this };
             window.ShowDialog();
             RenderAccounts();
             if (!window.Saved || !window.ProxyChanged) return;

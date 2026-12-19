@@ -14,6 +14,7 @@ public partial class GlobalSettingsWindow : Window
     private readonly Func<bool> toggleTaskBoard;
     private readonly Func<bool> toggleSharedSpace;
     private readonly Func<bool> toggleSharedAutoArchive;
+    private readonly Func<bool>? toggleFingerprintIsolation;
     private readonly Func<string> pickDownloadDir;
     private readonly Func<string> resetDownloadDir;
     private readonly Action openCredentials;
@@ -26,6 +27,7 @@ public partial class GlobalSettingsWindow : Window
     private bool taskBoardEnabled;
     private bool sharedSpaceEnabled;
     private bool sharedAutoArchiveEnabled;
+    private bool fingerprintIsolationEnabled;
     private string currentDownloadDir;
     private bool suppressLevelEvents = true;
     private ThemePalette palette;
@@ -50,13 +52,16 @@ public partial class GlobalSettingsWindow : Window
         Func<string> resetDownloadDir,
         Action openCredentials,
         Action checkUpdate,
-        Action? openSubscriptions = null)
+        Action? openSubscriptions = null,
+        bool fingerprintIsolationEnabled = false,
+        Func<bool>? toggleFingerprintIsolation = null)
     {
         this.isDarkTheme = isDarkTheme;
         currentLanguagePref = LanguageHelper.Normalize(languagePref);
         this.taskBoardEnabled = taskBoardEnabled;
         this.sharedSpaceEnabled = sharedSpaceEnabled;
         this.sharedAutoArchiveEnabled = sharedAutoArchiveEnabled;
+        this.fingerprintIsolationEnabled = fingerprintIsolationEnabled;
         currentDownloadDir = downloadDir ?? "";
         this.toggleTheme = toggleTheme;
         this.setLanguage = setLanguage;
@@ -64,6 +69,7 @@ public partial class GlobalSettingsWindow : Window
         this.toggleTaskBoard = toggleTaskBoard;
         this.toggleSharedSpace = toggleSharedSpace;
         this.toggleSharedAutoArchive = toggleSharedAutoArchive;
+        this.toggleFingerprintIsolation = toggleFingerprintIsolation;
         this.pickDownloadDir = pickDownloadDir;
         this.resetDownloadDir = resetDownloadDir;
         this.openCredentials = openCredentials;
@@ -117,6 +123,11 @@ public partial class GlobalSettingsWindow : Window
         SubSharedSpace.Text = Strings.GsSharedSpaceSub;
         LblSharedAutoArchive.Text = Strings.GsSharedAutoArchiveLabel;
 
+        LblFingerprint.Text = Strings.IsChinese ? "设备指纹与环境隔离" : "Device Fingerprint Isolation";
+        SubFingerprint.Text = Strings.IsChinese
+            ? "每号独立固定 Windows Chrome UA / Sec-CH-UA、核数与内存、Canvas / WebAudio 噪声及 WebRTC 防 IP 泄露；各号时区与语言可在账号配置中单独指定。"
+            : "Per-account deterministic Windows Chrome UA / Sec-CH-UA, CPU/RAM, Canvas/WebAudio noise, and WebRTC IP leak protection. Timezone & language can be set per account anytime.";
+
         LblDownload.Text = Strings.GsDownloadTitle;
         BtnResetDir.Content = Strings.GsDownloadReset;
         BtnPickDir.Content = Strings.GsDownloadPick;
@@ -155,6 +166,7 @@ public partial class GlobalSettingsWindow : Window
 
         RefreshTaskBoardToggleVisual();
         RefreshSharedSpaceToggleVisual();
+        RefreshFingerprintToggleVisual();
 
         SubDownload.Text = string.IsNullOrWhiteSpace(currentDownloadDir) ? Strings.GsDownloadDefault : currentDownloadDir;
         BtnResetDir.Visibility = string.IsNullOrWhiteSpace(currentDownloadDir) ? Visibility.Collapsed : Visibility.Visible;
@@ -196,14 +208,21 @@ public partial class GlobalSettingsWindow : Window
         BtnSharedAutoArchiveToggle.Foreground = sharedAutoArchiveEnabled ? Brushes.White : palette.Foreground;
     }
 
+    private void RefreshFingerprintToggleVisual()
+    {
+        BtnFingerprintToggle.Content = fingerprintIsolationEnabled ? Strings.GsStateOn : Strings.GsStateOff;
+        BtnFingerprintToggle.Background = fingerprintIsolationEnabled ? palette.Accent : palette.ButtonBg;
+        BtnFingerprintToggle.Foreground = fingerprintIsolationEnabled ? Brushes.White : palette.Foreground;
+    }
+
     private void ApplyTheme()
     {
         Background = palette.DrawerBg;
-        foreach (var card in new[] { CardTheme, CardLanguage, CardAutoApprove, CardTaskBoard, CardSharedSpace, CardDownload, CardSubscriptions, CardCredentials, CardUpdate })
+        foreach (var card in new[] { CardTheme, CardLanguage, CardAutoApprove, CardTaskBoard, CardSharedSpace, CardFingerprint, CardDownload, CardSubscriptions, CardCredentials, CardUpdate })
             card.Background = palette.CardBg;
-        foreach (var title in new[] { LblTheme, LblLanguage, LblAutoApprove, LblTaskBoard, LblSharedSpace, LblDownload, LblSubscriptions, LblCredentials, LblUpdate, TxtL0Title, TxtL1Title, TxtL2Title, TxtL3Title })
+        foreach (var title in new[] { LblTheme, LblLanguage, LblAutoApprove, LblTaskBoard, LblSharedSpace, LblFingerprint, LblDownload, LblSubscriptions, LblCredentials, LblUpdate, TxtL0Title, TxtL1Title, TxtL2Title, TxtL3Title })
             title.Foreground = palette.Foreground;
-        foreach (var sub in new[] { SubTheme, SubLanguage, SubAutoApprove, SubTaskBoard, SubSharedSpace, LblSharedAutoArchive, SubDownload, SubSubscriptions, SubCredentials, SubUpdate, TxtL0Desc, TxtL1Desc, TxtL2Desc, TxtL3Desc })
+        foreach (var sub in new[] { SubTheme, SubLanguage, SubAutoApprove, SubTaskBoard, SubSharedSpace, LblSharedAutoArchive, SubFingerprint, SubDownload, SubSubscriptions, SubCredentials, SubUpdate, TxtL0Desc, TxtL1Desc, TxtL2Desc, TxtL3Desc })
             sub.Foreground = palette.MutedText;
         foreach (var btn in new[] { BtnThemeToggle, BtnResetDir, BtnPickDir, BtnSubscriptions, BtnCredentials, BtnCheckUpdate })
         {
@@ -213,6 +232,7 @@ public partial class GlobalSettingsWindow : Window
         RefreshLanguageButtonsVisual();
         RefreshTaskBoardToggleVisual();
         RefreshSharedSpaceToggleVisual();
+        RefreshFingerprintToggleVisual();
         if (hasUpdate)
         {
             BtnCheckUpdate.Background = palette.Accent;
@@ -257,6 +277,13 @@ public partial class GlobalSettingsWindow : Window
     {
         sharedAutoArchiveEnabled = toggleSharedAutoArchive();
         RefreshSharedSpaceToggleVisual();
+    }
+
+    private void OnFingerprintToggleClick(object sender, RoutedEventArgs e)
+    {
+        if (toggleFingerprintIsolation == null) return;
+        fingerprintIsolationEnabled = toggleFingerprintIsolation();
+        RefreshFingerprintToggleVisual();
     }
 
     private int CurrentSelectedLevel()

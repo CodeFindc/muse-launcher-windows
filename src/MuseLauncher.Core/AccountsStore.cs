@@ -104,6 +104,7 @@ public sealed class AccountsStore
             {
                 Proxy = inheritProxy ?? "",
                 ForceProxy = inheritForceProxy,
+                FpSeed = FingerprintProfile.GenerateSeed(),
             };
             var candidate = accounts.Select(account => account.Clone()).ToList();
             candidate.Add(added);
@@ -137,7 +138,12 @@ public sealed class AccountsStore
                     Avatar = draft.Avatar,
                     AvatarImage = draft.AvatarImage,
                     Proxy = draft.Proxy,
+                    ProxySubId = draft.ProxySubId,
+                    ProxyNodeName = draft.ProxyNodeName,
                     ForceProxy = draft.ForceProxy,
+                    FpSeed = string.IsNullOrWhiteSpace(draft.FpSeed) ? FingerprintProfile.GenerateSeed() : draft.FpSeed.Trim(),
+                    FpTimezone = FingerprintProfile.NormalizeTimezone(draft.FpTimezone),
+                    FpLanguage = FingerprintProfile.NormalizeLanguage(draft.FpLanguage),
                     Tags = new List<string>(draft.Tags),
                     Logged = false,
                 });
@@ -285,4 +291,8 @@ public sealed class AccountsStore
 
     public string GetLanguage() { lock (gate) return LanguageHelper.Normalize(prefs.GetString("language", LanguageHelper.System)); }
     public void SetLanguage(string? language) { lock (gate) prefs.PutString("language", LanguageHelper.Normalize(language)); }
+
+    /// <summary>是否开启多号独立设备指纹隔离（每号持久化固定 Windows UA/Sec-CH-UA/核数/内存/Canvas/Audio/WebRTC）。</summary>
+    public bool IsFingerprintIsolationEnabled() { lock (gate) return prefs.GetBoolean("fingerprintIsolationEnabled", false); }
+    public void SetFingerprintIsolationEnabled(bool value) { lock (gate) prefs.PutBoolean("fingerprintIsolationEnabled", value); }
 }

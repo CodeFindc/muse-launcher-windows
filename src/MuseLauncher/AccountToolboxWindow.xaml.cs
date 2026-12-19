@@ -202,6 +202,12 @@ public partial class AccountToolboxWindow : Window
             }
 
             var core = wv.CoreWebView2;
+            await AccountWebHost.ApplyFingerprintIsolationAsync(
+                core,
+                acctHost.Fingerprint,
+                acctHost.RealBrowserUserAgent,
+                acctHost.BlockWebRtcLeak,
+                acctHost.HasPlainHttpProxy);
             core.NavigationStarting += (_, e) =>
             {
                 if (closed) { e.Cancel = true; return; }

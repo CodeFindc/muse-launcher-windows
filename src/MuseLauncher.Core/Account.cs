@@ -32,6 +32,15 @@ public class Account
     /// <summary>取消浏览器的本机地址代理绕过；不是系统级防直连。</summary>
     public bool ForceProxy { get; set; }
 
+    /// <summary>持久化设备指纹随机种子（12位十六进制，空则按账号 ID 派生）</summary>
+    public string FpSeed { get; set; } = "";
+
+    /// <summary>账号独立 IANA 时区（如 America/Los_Angeles；空 = 跟随系统）</summary>
+    public string FpTimezone { get; set; } = "";
+
+    /// <summary>账号独立 BCP-47 语言（如 en-US / ja-JP；空 = 跟随系统）</summary>
+    public string FpLanguage { get; set; } = "";
+
     /// <summary>标签（侧栏可按标签搜索）</summary>
     public List<string> Tags { get; set; } = new();
 
@@ -46,6 +55,9 @@ public class Account
         ProxySubId = ProxySubId,
         ProxyNodeName = ProxyNodeName,
         ForceProxy = ForceProxy,
+        FpSeed = FpSeed,
+        FpTimezone = FpTimezone,
+        FpLanguage = FpLanguage,
         Tags = new List<string>(Tags),
         Logged = Logged,
     };
