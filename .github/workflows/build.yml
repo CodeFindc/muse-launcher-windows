@@ -37,6 +37,13 @@ jobs:
       - name: Build slim in-process muse_box.dll
         run: pwsh -File scripts/build-musebox.ps1 -OutDir dist/MuseLauncher
 
+      - name: Verify release layout
+        run: |
+          if (-not (Test-Path dist/MuseLauncher/MuseLauncher.exe)) { throw "MuseLauncher.exe missing" }
+          if (-not (Test-Path dist/MuseLauncher/muse_box.dll)) { throw "muse_box.dll missing from dist/MuseLauncher" }
+          if (Test-Path dist/MuseLauncher/sing-box.exe) { throw "unexpected sing-box.exe in dist/MuseLauncher" }
+          Get-ChildItem dist/MuseLauncher | Format-Table Name, Length -AutoSize
+
       - name: Package zip
         run: Compress-Archive -Path dist/MuseLauncher/* -DestinationPath dist/MuseLauncher-win-x64.zip -Force
 

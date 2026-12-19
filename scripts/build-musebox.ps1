@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$SingBoxVersion = "1.14.9",
     [string]$OutDir = "",
     [string]$WorkDir = ""
@@ -40,6 +40,9 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+# 解析为绝对路径，避免 Push-Location 到 $SrcRepo 后相对 -OutDir 落到子目录内
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
+$WorkDir = (Resolve-Path -LiteralPath $WorkDir).Path
 
 $SrcRepo = Join-Path $WorkDir "sing-box"
 $Tag = "v$SingBoxVersion"
