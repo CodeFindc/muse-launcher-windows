@@ -13,7 +13,12 @@
     <AssemblyVersion>1.3.0.0</AssemblyVersion>
     <FileVersion>1.3.0.0</FileVersion>
     <InformationalVersion>1.3.0</InformationalVersion>
-    <Product>Muse 登录器 (Windows)</Product>
+    <Product>Muse Launcher</Product>
+    <Company>SeekStars</Company>
+    <Authors>SeekStars</Authors>
+    <Copyright>Copyright (c) 2025-2026 SeekStars</Copyright>
+    <Description>Multi-account desktop workspace launcher for Muse</Description>
+    <NeutralLanguage>zh-CN</NeutralLanguage>
     <ApplicationIcon>app_icon.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- 在 Linux/macOS 上交叉构建 WPF/Windows 桌面应用所需 -->
@@ -22,7 +27,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.11" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
   </ItemGroup>

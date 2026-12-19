@@ -17,14 +17,25 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
       - name: Run unit tests
         run: dotnet test tests/MuseLauncher.Core.Tests/MuseLauncher.Core.Tests.csproj -c Release
+
+      - name: Build Windows smoke entrypoint
+        run: dotnet build tests/MuseLauncher.WindowsSmoke/MuseLauncher.WindowsSmoke.csproj -c Release
 
       - name: Publish MuseLauncher (win-x64)
         run: dotnet publish src/MuseLauncher/MuseLauncher.csproj -c Release -r win-x64 --self-contained false -o dist/MuseLauncher
 
-      - name: Bundle full-featured sing-box.exe
-        run: pwsh -File scripts/fetch-singbox.ps1 -OutDir dist/MuseLauncher
+      # 自编译精简进程内 muse_box.dll（仅保留 QUIC + uTLS/REALITY + WireGuard 客户端标签；
+      # 零外部 sing-box.exe 子进程、零临时配置文件，避开官方 sing-box.exe 黑名单哈希）
+      - name: Build slim in-process muse_box.dll
+        run: pwsh -File scripts/build-musebox.ps1 -OutDir dist/MuseLauncher
 
       - name: Package zip
         run: Compress-Archive -Path dist/MuseLauncher/* -DestinationPath dist/MuseLauncher-win-x64.zip -Force

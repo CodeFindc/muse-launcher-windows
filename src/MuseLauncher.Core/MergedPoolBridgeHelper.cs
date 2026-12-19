@@ -49,6 +49,9 @@ public static class MergedPoolBridgeHelper
 
     public static string BuildEarlyNetworkSpyScript() => """
 (function(){try{
+  if(window!==window.top)return;
+  var h=(location&&location.hostname||'').toLowerCase();
+  if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return;
   if(window.__museEarlySpyInstalled)return;window.__museEarlySpyInstalled=true;
   var RE_WS_OOC=/"(?:out_of_credits|quota_exceeded|insufficient_credits|rate_limit_exceeded)"/i;
   var OrigWS=window.WebSocket;

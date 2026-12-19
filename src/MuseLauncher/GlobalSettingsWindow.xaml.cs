@@ -132,10 +132,10 @@ public partial class GlobalSettingsWindow : Window
         BtnResetDir.Content = Strings.GsDownloadReset;
         BtnPickDir.Content = Strings.GsDownloadPick;
 
-        LblSubscriptions.Text = Strings.IsChinese ? "代理订阅（内置 sing-box）" : "Proxy Subscriptions (sing-box)";
+        LblSubscriptions.Text = Strings.IsChinese ? "代理订阅（内置进程引擎）" : "Proxy Subscriptions (Embedded Engine)";
         SubSubscriptions.Text = Strings.IsChinese
-            ? "支持 VLESS / Trojan / SS / Hy2 / Clash / sing-box 订阅，无 VPN 分流"
-            : "Import VLESS / Trojan / SS / Hy2 / Clash / sing-box subscriptions (no VPN)";
+            ? "支持 VLESS / Trojan / SS / Hy2 / Clash / sing-box 订阅，进程内直连无子进程（无 VPN 分流）"
+            : "Import VLESS / Trojan / SS / Hy2 / Clash / sing-box subscriptions (in-process engine, no VPN)";
         BtnSubscriptions.Content = Strings.IsChinese ? "管理" : "Manage";
 
         LblCredentials.Text = Strings.GsCredentialsTitle;

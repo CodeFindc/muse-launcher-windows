@@ -4,6 +4,7 @@ using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using Microsoft.Win32;
 using MuseLauncher.Core;
 
 namespace MuseLauncher;
@@ -57,14 +58,16 @@ public static class ProxySubscriptionDialogs
         subStore.Reload();
         var win = new Window
         {
-            Title = Strings.IsChinese ? "代理订阅管理（内置 sing-box）" : "Proxy Subscriptions (sing-box)",
-            Width = 560,
-            Height = 520,
+            Title = Strings.IsChinese ? "代理订阅管理（sing-box）" : "Proxy Subscriptions (sing-box)",
+            Width = 580,
+            Height = 540,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Owner = owner,
             Background = palette.DrawerBg,
             ResizeMode = ResizeMode.CanResize,
         };
+        using var dialogCts = new CancellationTokenSource();
+        win.Closed += (_, _) => { try { dialogCts.Cancel(); } catch { } };
 
         var root = new DockPanel { Margin = new Thickness(16) };
 
@@ -77,19 +80,85 @@ public static class ProxySubscriptionDialogs
         topBar.Children.Add(btnRefreshAll);
         root.Children.Add(topBar);
 
-        var kernelReady = SingBoxProcessBridge.IsKernelAvailable();
+        var kernelCard = new Border
+        {
+            Background = palette.CardBg,
+            BorderBrush = palette.BorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 0, 0, 10),
+        };
+        var kernelDock = new DockPanel { LastChildFill = true };
+        var kernelBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        DockPanel.SetDock(kernelBtns, Dock.Right);
+        var btnDownloadKernel = MakeBtn(
+            Strings.IsChinese ? $"下载官方 v{SingBoxProcessBridge.RecommendedVersion}" : $"Download v{SingBoxProcessBridge.RecommendedVersion}",
+            palette, accent: true);
+        btnDownloadKernel.Padding = new Thickness(10, 5, 10, 5);
+        btnDownloadKernel.FontSize = 11.5;
+        var btnImportKernel = MakeBtn(Strings.IsChinese ? "导入本地" : "Import .exe", palette, accent: false);
+        btnImportKernel.Padding = new Thickness(10, 5, 10, 5);
+        btnImportKernel.FontSize = 11.5;
+        btnImportKernel.Margin = new Thickness(6, 0, 0, 0);
+        kernelBtns.Children.Add(btnDownloadKernel);
+        kernelBtns.Children.Add(btnImportKernel);
+        kernelDock.Children.Add(kernelBtns);
+
         var kernelHint = new TextBlock
         {
-            Text = kernelReady
-                ? (Strings.IsChinese ? "● 内置 sing-box.exe 已就绪（每账号独立无 VPN 本地桥接）" : "● sing-box.exe ready (per-account no-VPN local bridge)")
-                : (Strings.IsChinese ? "○ 未检测到 sing-box.exe（请放到程序同目录或使用 CI 构建包；HTTP/SOCKS5 仍可用）" : "○ sing-box.exe not found next to app (HTTP/SOCKS5 still work)"),
-            Foreground = kernelReady ? palette.Accent : palette.MutedText,
             FontSize = 11.5,
-            Margin = new Thickness(0, 0, 0, 10),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 10, 0),
             TextWrapping = TextWrapping.Wrap,
         };
-        DockPanel.SetDock(kernelHint, Dock.Top);
-        root.Children.Add(kernelHint);
+        kernelDock.Children.Add(kernelHint);
+        kernelCard.Child = kernelDock;
+        DockPanel.SetDock(kernelCard, Dock.Top);
+        root.Children.Add(kernelCard);
+
+        void RefreshKernelUi()
+        {
+            if (MuseBoxNativeBridge.IsAvailable)
+            {
+                var ver = MuseBoxNativeBridge.GetVersion();
+                var verTag = string.IsNullOrWhiteSpace(ver) ? "" : $" v{ver}";
+                kernelHint.Text = Strings.IsChinese
+                    ? $"● 内置进程引擎 muse_box.dll{verTag} 已就绪（零子进程 · 零临时配置 · 无 VPN 本地桥接）"
+                    : $"● Embedded muse_box.dll{verTag} ready (in-process, no-VPN local bridge)";
+                kernelHint.Foreground = palette.Accent;
+                kernelHint.ToolTip = MuseBoxNativeBridge.LoadedPath;
+                kernelBtns.Visibility = Visibility.Collapsed;
+                return;
+            }
+            kernelBtns.Visibility = Visibility.Visible;
+            var exe = SingBoxProcessBridge.FindExecutable();
+            if (exe != null)
+            {
+                kernelHint.Text = Strings.IsChinese
+                    ? "● 外部 sing-box.exe 已就绪（每账号独立无 VPN 本地桥接）"
+                    : "● External sing-box.exe ready (per-account no-VPN local bridge)";
+                kernelHint.Foreground = palette.Accent;
+                kernelHint.ToolTip = exe;
+                btnDownloadKernel.Content = Strings.IsChinese ? "重下内核" : "Reinstall";
+                btnDownloadKernel.Background = palette.ButtonBg;
+                btnDownloadKernel.Foreground = palette.Foreground;
+            }
+            else
+            {
+                kernelHint.Text = Strings.IsChinese
+                    ? "○ 当前开发构建未内置 muse_box.dll，可按需下载官方 sing-box（SHA-256 校验）或导入本地内核；HTTP/SOCKS5 已可直接用"
+                    : "○ Embedded muse_box.dll not found in this dev build; download verified sing-box or import .exe (HTTP/SOCKS5 ready)";
+                kernelHint.Foreground = palette.MutedText;
+                kernelHint.ToolTip = SingBoxProcessBridge.ManagedKernelPath;
+                btnDownloadKernel.Content = Strings.IsChinese
+                    ? $"下载官方 v{SingBoxProcessBridge.RecommendedVersion}"
+                    : $"Download v{SingBoxProcessBridge.RecommendedVersion}";
+                btnDownloadKernel.Background = palette.Accent;
+                btnDownloadKernel.Foreground = Brushes.White;
+            }
+        }
+        RefreshKernelUi();
 
         var statusLine = new TextBlock
         {
@@ -100,6 +169,75 @@ public static class ProxySubscriptionDialogs
         };
         DockPanel.SetDock(statusLine, Dock.Bottom);
         root.Children.Add(statusLine);
+
+        btnDownloadKernel.Click += async (_, _) =>
+        {
+            btnDownloadKernel.IsEnabled = false;
+            btnImportKernel.IsEnabled = false;
+            statusLine.Text = Strings.IsChinese
+                ? $"正在从 GitHub 官方源下载 sing-box v{SingBoxProcessBridge.RecommendedVersion}（含 SHA-256 校验）…"
+                : $"Downloading official sing-box v{SingBoxProcessBridge.RecommendedVersion} (SHA-256 verified)…";
+            try
+            {
+                var prog = new Progress<(long Downloaded, long Total)>(p =>
+                {
+                    if (dialogCts.IsCancellationRequested) return;
+                    if (p.Total > 0)
+                    {
+                        var pct = (int)((p.Downloaded * 100L) / p.Total);
+                        statusLine.Text = Strings.IsChinese
+                            ? $"正在下载官方 sing-box ({pct}% · {p.Downloaded / (1024 * 1024.0):0.1} / {p.Total / (1024 * 1024.0):0.1} MB)…"
+                            : $"Downloading sing-box ({pct}% · {p.Downloaded / (1024 * 1024.0):0.1} / {p.Total / (1024 * 1024.0):0.1} MB)…";
+                    }
+                });
+                var installed = await SingBoxProcessBridge.DownloadAndInstallOfficialKernelAsync(currentProxy, prog, dialogCts.Token);
+                if (!dialogCts.IsCancellationRequested)
+                {
+                    statusLine.Text = Strings.IsChinese
+                        ? $"SHA-256 校验通过，已安装至 {installed}"
+                        : $"SHA-256 verified and installed to {installed}";
+                    RefreshKernelUi();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!dialogCts.IsCancellationRequested)
+                    statusLine.Text = (Strings.IsChinese ? "下载或校验失败：" : "Download/verify failed: ") + ex.Message;
+            }
+            finally
+            {
+                if (!dialogCts.IsCancellationRequested)
+                {
+                    btnDownloadKernel.IsEnabled = true;
+                    btnImportKernel.IsEnabled = true;
+                }
+            }
+        };
+
+        btnImportKernel.Click += (_, _) =>
+        {
+            var ofd = new OpenFileDialog
+            {
+                Title = Strings.IsChinese ? "选择本地 sing-box.exe" : "Select local sing-box.exe",
+                Filter = "sing-box.exe|sing-box.exe|Executable (*.exe)|*.exe",
+                CheckFileExists = true,
+                Multiselect = false,
+            };
+            if (ofd.ShowDialog(win) != true) return;
+            try
+            {
+                var installed = SingBoxProcessBridge.ImportLocalKernel(ofd.FileName);
+                statusLine.Text = Strings.IsChinese
+                    ? $"已导入 sing-box.exe 至 {installed}"
+                    : $"Imported sing-box.exe to {installed}";
+                RefreshKernelUi();
+            }
+            catch (Exception ex)
+            {
+                statusLine.Text = (Strings.IsChinese ? "导入失败：" : "Import failed: ") + ex.Message;
+            }
+        };
 
         var listPanel = new StackPanel();
         var scroll = new ScrollViewer

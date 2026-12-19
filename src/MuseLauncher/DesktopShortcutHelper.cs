@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.IO;
-using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -48,32 +50,76 @@ public static class DesktopShortcutHelper
 
         var safeName = SanitizeFileName(displayName);
         var shortcutPath = Path.Combine(desktop, safeName + ".lnk");
+        var desc = Strings.F(nameof(Strings.ShortcutDescFmt), displayName);
+        WriteShellLink(
+            shortcutPath,
+            exePath,
+            arguments,
+            Path.GetDirectoryName(exePath) ?? "",
+            desc,
+            File.Exists(iconPath) ? iconPath : null);
+        return shortcutPath;
+    }
 
-        var shellType = Type.GetTypeFromProgID("WScript.Shell")
-            ?? throw new InvalidOperationException("系统缺少 WScript.Shell 组件，无法创建快捷方式");
-        var shell = Activator.CreateInstance(shellType)
-            ?? throw new InvalidOperationException("无法初始化 WScript.Shell");
+    /// <summary>使用标准 Win32 COM IShellLinkW + IPersistFile 写入桌面 .lnk 快捷方式。</summary>
+    internal static void WriteShellLink(
+        string shortcutPath,
+        string targetPath,
+        string arguments,
+        string workingDirectory,
+        string description,
+        string? iconPath)
+    {
+        var link = (IShellLinkW)new ShellLink();
         try
         {
-            var shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { shortcutPath })
-                ?? throw new InvalidOperationException("创建快捷方式对象失败");
-            var scType = shortcut.GetType();
-            scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { exePath });
-            scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
-            scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut,
-                new object[] { Path.GetDirectoryName(exePath) ?? "" });
-            scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut,
-                new object[] { Strings.F(nameof(Strings.ShortcutDescFmt), displayName) });
-            if (File.Exists(iconPath))
-                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { iconPath + ",0" });
-            scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
-            return shortcutPath;
+            link.SetPath(targetPath);
+            if (!string.IsNullOrEmpty(arguments)) link.SetArguments(arguments);
+            if (!string.IsNullOrEmpty(workingDirectory)) link.SetWorkingDirectory(workingDirectory);
+            if (!string.IsNullOrEmpty(description))
+                link.SetDescription(description.Length > 260 ? description[..260] : description);
+            if (!string.IsNullOrEmpty(iconPath) && File.Exists(iconPath))
+                link.SetIconLocation(iconPath, 0);
+
+            var persistFile = (IPersistFile)link;
+            persistFile.Save(shortcutPath, true);
         }
         finally
         {
-            if (System.Runtime.InteropServices.Marshal.IsComObject(shell))
-                System.Runtime.InteropServices.Marshal.ReleaseComObject(shell);
+            if (Marshal.IsComObject(link))
+                Marshal.ReleaseComObject(link);
         }
+    }
+
+    [ComImport]
+    [Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink
+    {
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("000214F9-0000-0000-C000-000000000046")]
+    private interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out ushort pwHotkey);
+        void SetHotkey(ushort wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+        void Resolve(IntPtr hwnd, uint fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
     }
 
     private static string BuildIcon(string fileName, string? avatar, string? avatarImage, ThemePalette palette)

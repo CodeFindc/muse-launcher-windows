@@ -321,10 +321,9 @@ public sealed class AccountWebHost : IAsyncDisposable
         }
     }
 
-    private void AttachEvents()
+    internal void AttachProxyAuthHandler(CoreWebView2 targetCore)
     {
-        var core = Core;
-        core.BasicAuthenticationRequested += (_, e) =>
+        targetCore.BasicAuthenticationRequested += (_, e) =>
         {
             if (disposing || proxyBridge == null) return;
             // 只给本机桥接完整 origin 的固定 realm 提供随机本地凭证，绝不向 WebView2 提交上游密码。
@@ -339,6 +338,12 @@ public sealed class AccountWebHost : IAsyncDisposable
             e.Response.UserName = proxyBridge.Username;
             e.Response.Password = proxyBridge.Password;
         };
+    }
+
+    private void AttachEvents()
+    {
+        var core = Core;
+        AttachProxyAuthHandler(core);
         core.NewWindowRequested += (_, e) =>
         {
             e.Handled = true;

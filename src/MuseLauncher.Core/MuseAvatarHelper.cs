@@ -27,6 +27,7 @@ public static class MuseAvatarHelper
     public static string BuildEarlyBlobHookScript() => """
         (function(){
           try{
+            if(window!==window.top)return;
             var h=(location&&location.hostname||'').toLowerCase();
             if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return;
           }catch(e){return;}

@@ -202,6 +202,7 @@ public partial class AccountToolboxWindow : Window
             }
 
             var core = wv.CoreWebView2;
+            acctHost.AttachProxyAuthHandler(core);
             await AccountWebHost.ApplyFingerprintIsolationAsync(
                 core,
                 acctHost.Fingerprint,

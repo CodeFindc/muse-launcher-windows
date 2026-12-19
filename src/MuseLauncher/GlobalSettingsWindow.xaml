@@ -181,14 +181,14 @@
             </DockPanel>
         </Border>
 
-        <!-- 代理订阅（内置 sing-box） -->
+        <!-- 代理订阅（内置进程引擎） -->
         <Border x:Name="CardSubscriptions" Background="#151A22" CornerRadius="10" Padding="14,11" Margin="0,0,0,10">
             <DockPanel LastChildFill="True">
                 <Button x:Name="BtnSubscriptions" DockPanel.Dock="Right" Content="管理" Style="{StaticResource SmallBtn}"
                         VerticalAlignment="Center" Click="OnSubscriptionsClick"/>
                 <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-                    <TextBlock x:Name="LblSubscriptions" Text="代理订阅（内置 sing-box）" Style="{StaticResource SectionTitle}"/>
-                    <TextBlock x:Name="SubSubscriptions" Text="支持 VLESS / Trojan / SS / Hy2 / Clash / sing-box 订阅"
+                    <TextBlock x:Name="LblSubscriptions" Text="代理订阅（内置进程引擎）" Style="{StaticResource SectionTitle}"/>
+                    <TextBlock x:Name="SubSubscriptions" Text="支持 VLESS / Trojan / SS / Hy2 / Clash / sing-box 订阅，进程内直连无子进程"
                                Foreground="#8A9099" FontSize="11.5" Margin="0,3,0,0" TextWrapping="Wrap"/>
                 </StackPanel>
             </DockPanel>

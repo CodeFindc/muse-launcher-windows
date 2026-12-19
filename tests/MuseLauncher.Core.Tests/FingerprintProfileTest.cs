@@ -1,3 +1,7 @@
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using MuseLauncher.Core;
 using Xunit;
@@ -253,5 +257,139 @@ public class FingerprintProfileTest
         Assert.Equal("cafe1234babe", acct.FpSeed);
         Assert.Equal("Asia/Tokyo", acct.FpTimezone);
         Assert.Equal("ja-JP", acct.FpLanguage);
+    }
+
+    [Fact]
+    public void EarlyNetworkSpyAndBlobHook_EnforceTopFrameAndMuseHostGuard()
+    {
+        var spy = MergedPoolBridgeHelper.BuildEarlyNetworkSpyScript();
+        Assert.Contains("window!==window.top", spy);
+        Assert.Contains("h!=='muse.ai'&&!h.endsWith('.muse.ai')", spy);
+
+        var blob = MuseAvatarHelper.BuildEarlyBlobHookScript();
+        Assert.Contains("window!==window.top", blob);
+        Assert.Contains("h!=='muse.ai'&&!h.endsWith('.muse.ai')", blob);
+    }
+
+    [Fact]
+    public async Task SingBoxInstallFromArchive_VerifiesSha256AndPeHeaderAtomically()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "MuseSbTest-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            byte[] MakeZip(byte[] exePayload, string entryName = "sing-box-1.14.9-windows-amd64/sing-box.exe")
+            {
+                using var ms = new MemoryStream();
+                using (var za = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+                {
+                    var e = za.CreateEntry(entryName);
+                    using var es = e.Open();
+                    es.Write(exePayload, 0, exePayload.Length);
+                }
+                return ms.ToArray();
+            }
+
+            var fakePe = new byte[128];
+            fakePe[0] = (byte)'M';
+            fakePe[1] = (byte)'Z';
+            var goodZip = MakeZip(fakePe);
+            var goodHash = Convert.ToHexString(SHA256.HashData(goodZip)).ToLowerInvariant();
+            var dest = Path.Combine(tempRoot, "sing-box.exe");
+
+            // 1. 错误 SHA-256 必须拒绝且不落盘
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                SingBoxProcessBridge.InstallFromArchiveAsync(
+                    new MemoryStream(goodZip),
+                    new string('0', 64),
+                    dest));
+            Assert.False(File.Exists(dest));
+
+            // 2. 非 PE（无 MZ 头）即使 SHA-256 匹配也必须拒绝
+            var badExeZip = MakeZip("not-a-pe-binary"u8.ToArray());
+            var badExeHash = Convert.ToHexString(SHA256.HashData(badExeZip)).ToLowerInvariant();
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                SingBoxProcessBridge.InstallFromArchiveAsync(
+                    new MemoryStream(badExeZip),
+                    badExeHash,
+                    dest));
+            Assert.False(File.Exists(dest));
+
+            // 3. 合法 SHA-256 + PE MZ 头成功原子落盘
+            var installed = await SingBoxProcessBridge.InstallFromArchiveAsync(
+                new MemoryStream(goodZip),
+                goodHash,
+                dest);
+            Assert.Equal(Path.GetFullPath(dest), installed);
+            Assert.True(File.Exists(dest));
+            Assert.Equal(fakePe, await File.ReadAllBytesAsync(dest));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class FakeInProcessMuseBox : IMuseBoxNativeEngine
+    {
+        private readonly Dictionary<long, TcpListener> listeners = new();
+        private long nextHandle = 1;
+        public List<long> StoppedHandles { get; } = new();
+        public int StopAllCalls { get; private set; }
+        public bool IsAvailable => true;
+        public string? LoadedPath => "C:\\synthetic\\muse_box.dll";
+        public string? GetVersion() => "1.14.9-test";
+
+        public long Start(string configJson)
+        {
+            using var doc = JsonDocument.Parse(configJson);
+            var port = doc.RootElement.GetProperty("inbounds")[0].GetProperty("listen_port").GetInt32();
+            var ln = new TcpListener(IPAddress.Loopback, port);
+            ln.Start();
+            var id = nextHandle++;
+            listeners[id] = ln;
+            return id;
+        }
+
+        public void Stop(long handle)
+        {
+            StoppedHandles.Add(handle);
+            if (listeners.Remove(handle, out var ln)) ln.Stop();
+        }
+
+        public void StopAll()
+        {
+            StopAllCalls++;
+            foreach (var ln in listeners.Values) ln.Stop();
+            listeners.Clear();
+        }
+    }
+
+    [Fact]
+    public async Task SingBoxProcessBridge_UsesInProcessMuseBoxEngineWhenAvailable()
+    {
+        var fake = new FakeInProcessMuseBox();
+        MuseBoxNativeBridge.SetEngineForTests(fake);
+        try
+        {
+            Assert.True(SingBoxProcessBridge.IsKernelAvailable());
+            Assert.Equal("1.14.9-test", MuseBoxNativeBridge.GetVersion());
+
+            await using var bridge = await SingBoxProcessBridge.StartAsync(
+                "trojan://secretpass@example.com:443?sni=example.com#NodeA");
+            Assert.True(bridge.IsInProcess);
+            Assert.True(bridge.Port > 0);
+            Assert.Equal($"http://127.0.0.1:{bridge.Port}/", bridge.Address.ToString());
+
+            await bridge.DisposeAsync();
+            Assert.Contains(1L, fake.StoppedHandles);
+
+            SingBoxProcessBridge.KillAllLiveProcesses();
+            Assert.Equal(1, fake.StopAllCalls);
+        }
+        finally
+        {
+            MuseBoxNativeBridge.SetEngineForTests(null);
+        }
     }
 }
