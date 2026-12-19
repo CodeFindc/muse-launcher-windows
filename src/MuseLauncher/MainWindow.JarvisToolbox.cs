@@ -20,6 +20,10 @@ public partial class MainWindow
     private LocalFilesNodeConfig localFilesConfig = new();
     private MuseFilesNodeClient museFilesNode = null!;
     private long activeFilesNodeAccountId = -1;
+    private long inFlightFilesNodeAccountId = -1;
+    private long filesNodeConnectEpoch;
+    private long manuallyStoppedFilesNodeAccountId = -1;
+    private int autoConnectFilesNodeBusy;
     private bool nativeUploadInFlight;
     private DispatcherTimer? railLongPressTimer;
     private long railLongPressAccountId = -1;
@@ -34,7 +38,10 @@ public partial class MainWindow
             Path.Combine(appDir, "Toolbox"),
             new DpapiSecretProtector("SharedToolbox.v1"));
         localFilesConfig = LocalFilesConfigStore.Load();
-        museFilesNode = new MuseFilesNodeClient(() => localFilesConfig)
+        var policy = new LocalFilesPolicy(
+            () => localFilesConfig,
+            extraProtectedDirs: new[] { appDir });
+        museFilesNode = new MuseFilesNodeClient(() => localFilesConfig, new LocalFilesCommandEngine(policy))
         {
             ApprovalHandler = HandleLocalFileApprovalAsync,
         };
@@ -42,6 +49,9 @@ public partial class MainWindow
 
     private void StopLocalFilesNodeOnClose()
     {
+        Interlocked.Increment(ref filesNodeConnectEpoch);
+        activeFilesNodeAccountId = -1;
+        Interlocked.Exchange(ref inFlightFilesNodeAccountId, -1);
         var node = museFilesNode;
         if (node != null)
             _ = Task.Run(async () => { try { await node.StopAsync().ConfigureAwait(false); } catch { } });
@@ -353,10 +363,13 @@ public partial class MainWindow
                 localFilesConfig = cfg;
                 try { LocalFilesConfigStore.Save(cfg); } catch { }
             },
-            ConnectCurrentAccountAsync = ConnectLocalFilesNodeForCurrentAccountAsync,
+            ConnectCurrentAccountAsync = () => ConnectLocalFilesNodeForCurrentAccountAsync(isManual: true),
             DisconnectAsync = async () =>
             {
+                Interlocked.Increment(ref filesNodeConnectEpoch);
+                manuallyStoppedFilesNodeAccountId = store.GetCurrentId();
                 activeFilesNodeAccountId = -1;
+                Interlocked.Exchange(ref inFlightFilesNodeAccountId, -1);
                 await museFilesNode.StopAsync();
             },
             Toast = Toast,
@@ -372,21 +385,81 @@ public partial class MainWindow
         win.Show();
     }
 
-    private async Task ConnectLocalFilesNodeForCurrentAccountAsync()
+    private async Task ConnectLocalFilesNodeForCurrentAccountAsync(bool isManual = false)
     {
         if (closing) return;
         var acct = store.FindById(store.GetCurrentId());
         if (acct == null)
         {
-            Toast("请先选择一个账号");
+            if (isManual) Toast("请先选择一个账号");
             return;
         }
-        var creds = await Task.Run(() => jarvisStore.Load(acct.Id));
-        if (!creds.HasNativeNoise)
+        if (isManual) manuallyStoppedFilesNodeAccountId = -1;
+
+        var targetAccountId = acct.Id;
+        var myEpoch = Interlocked.Increment(ref filesNodeConnectEpoch);
+        Interlocked.Exchange(ref inFlightFilesNodeAccountId, targetAccountId);
+        try
         {
-            Toast("当前账号尚未捕获到 Muse VM 凭据，请先在主窗口打开 muse.ai 对话页");
-            return;
+            var (ep, blockReason) = await BuildFilesNodeEndpointAsync(targetAccountId);
+            // 异步加载凭据返回后强验建连代数、窗口关闭状态、当前活跃账号与手动断开标记，杜绝代理变更/切号/并发建连乱序覆盖
+            if (Volatile.Read(ref filesNodeConnectEpoch) != myEpoch
+                || closing
+                || store.GetCurrentId() != targetAccountId
+                || manuallyStoppedFilesNodeAccountId == targetAccountId)
+                return;
+
+            if (ep == null)
+            {
+                var latestAcct = store.FindById(targetAccountId);
+                if (latestAcct != null && latestAcct.ForceProxy && string.IsNullOrWhiteSpace((latestAcct.Proxy ?? "").Trim()))
+                {
+                    activeFilesNodeAccountId = -1;
+                    await museFilesNode.StopAsync();
+                }
+                if (isManual && !string.IsNullOrWhiteSpace(blockReason))
+                    Toast(blockReason);
+                return;
+            }
+
+            // 最后一次核验当前账号代理未在异步读取期间漂移（Fail-Closed）
+            var checkAcct = store.FindById(targetAccountId);
+            if (checkAcct == null
+                || (checkAcct.ForceProxy && string.IsNullOrWhiteSpace((checkAcct.Proxy ?? "").Trim()))
+                || !string.Equals((checkAcct.Proxy ?? "").Trim(), ep.RawProxy, StringComparison.Ordinal))
+                return;
+
+            activeFilesNodeAccountId = targetAccountId;
+            // 重连时动态刷新最新 VM JWT、NotaryToken 与代理策略（防止短命 JWT 过期或切代理后重连死循环）
+            await museFilesNode.StartAsync(ep, async _ =>
+            {
+                if (closing || Volatile.Read(ref filesNodeConnectEpoch) != myEpoch || store.GetCurrentId() != targetAccountId)
+                    return null;
+                var (refreshed, _) = await BuildFilesNodeEndpointAsync(targetAccountId).ConfigureAwait(false);
+                return refreshed;
+            });
         }
+        finally
+        {
+            if (Volatile.Read(ref filesNodeConnectEpoch) == myEpoch)
+                Interlocked.Exchange(ref inFlightFilesNodeAccountId, -1);
+        }
+    }
+
+    private async Task<(MuseNodeEndpointConfig? Endpoint, string? BlockReason)> BuildFilesNodeEndpointAsync(long accountId)
+    {
+        var acct = store.FindById(accountId);
+        if (acct == null) return (null, "账号不存在");
+
+        // Fail-Closed 代理校验：开启「强制代理」却无有效代理时严禁直连暴露真实 IP
+        var rawProxy = (acct.Proxy ?? "").Trim();
+        if (acct.ForceProxy && string.IsNullOrWhiteSpace(rawProxy))
+            return (null, "当前账号已开启「强制代理」但未配置代理，已阻止文件节点直连");
+
+        var creds = await Task.Run(() => jarvisStore.Load(acct.Id)).ConfigureAwait(false);
+        if (!creds.HasNativeNoise)
+            return (null, "当前账号尚未捕获到 Muse VM 凭据，请先在主窗口打开 muse.ai 对话页");
+
         var lang = FingerprintProfile.ResolveEffectiveAcceptLanguage(acct.FpLanguage, Strings.CurrentPreference);
         var ua = fingerprintIsolationEnabled
             ? FingerprintProfile.Resolve(acct.Id, acct.FpSeed, null, acct.FpTimezone, acct.FpLanguage, true).UserAgent
@@ -405,19 +478,53 @@ public partial class MainWindow
             creds.EffectiveNoiseJwt,
             creds.NotaryToken,
             ua,
-            acct.Proxy,
+            rawProxy,
             lang);
+        return (ep, null);
+    }
 
-        activeFilesNodeAccountId = acct.Id;
-        await museFilesNode.StartAsync(ep);
+    private async Task RestartOrStopFilesNodeForProxyOrAccountChangeAsync(long? affectedAccountId, bool deleted = false)
+    {
+        var activeId = activeFilesNodeAccountId;
+        var inFlightId = Volatile.Read(ref inFlightFilesNodeAccountId);
+        var currentId = store.GetCurrentId();
+        var affectsRunningOrPending = !affectedAccountId.HasValue
+            || activeId == affectedAccountId.Value
+            || inFlightId == affectedAccountId.Value
+            || currentId == affectedAccountId.Value;
+        if (!affectsRunningOrPending) return;
+
+        // 无论是否已建立连接，均先递增建连代数，立即作废正在 await BuildFilesNodeEndpointAsync 中的旧代理建连
+        Interlocked.Increment(ref filesNodeConnectEpoch);
+        Interlocked.Exchange(ref inFlightFilesNodeAccountId, -1);
+
+        var targetId = activeId > 0 ? activeId : inFlightId;
+        if (targetId <= 0) return;
+
+        activeFilesNodeAccountId = -1;
+        try { await museFilesNode.StopAsync(); } catch { }
+        if (deleted || closing) return;
+
+        // 代理或订阅更新后立即用最新代理配置重建文件节点（若账号新配置触发 ForceProxy 阻断则保持停止）
+        if (store.GetCurrentId() == targetId && manuallyStoppedFilesNodeAccountId != targetId)
+        {
+            await ConnectLocalFilesNodeForCurrentAccountAsync(isManual: false);
+        }
     }
 
     private void OnActiveAccountChangedForFilesNode(long newAccountId)
     {
         localFilesNodeWindow?.SyncActiveAccountHeader();
-        if (activeFilesNodeAccountId > 0 && activeFilesNodeAccountId != newAccountId)
+        if (manuallyStoppedFilesNodeAccountId > 0 && manuallyStoppedFilesNodeAccountId != newAccountId)
+            manuallyStoppedFilesNodeAccountId = -1;
+
+        var inFlightId = Volatile.Read(ref inFlightFilesNodeAccountId);
+        if ((activeFilesNodeAccountId > 0 && activeFilesNodeAccountId != newAccountId)
+            || (inFlightId > 0 && inFlightId != newAccountId))
         {
+            Interlocked.Increment(ref filesNodeConnectEpoch);
             activeFilesNodeAccountId = -1;
+            Interlocked.Exchange(ref inFlightFilesNodeAccountId, -1);
             _ = Task.Run(async () =>
             {
                 try { await museFilesNode.StopAsync().ConfigureAwait(false); } catch { }
@@ -435,14 +542,35 @@ public partial class MainWindow
     {
         if (closing || !localFilesConfig.AutoConnect) return;
         if (accountId != store.GetCurrentId()) return;
-        if (activeFilesNodeAccountId == accountId && museFilesNode.State is MuseNodeConnectionState.Registered or MuseNodeConnectionState.Connecting)
+        if (manuallyStoppedFilesNodeAccountId == accountId) return;
+        var st = museFilesNode.State;
+        if (st is MuseNodeConnectionState.Registered or MuseNodeConnectionState.Connecting
+            or MuseNodeConnectionState.Reconnecting or MuseNodeConnectionState.Unpaired)
             return;
-        var creds = jarvisStore.Load(accountId);
-        if (!creds.HasNativeNoise) return;
-        Dispatcher.BeginInvoke(async () =>
+        if (Interlocked.CompareExchange(ref autoConnectFilesNodeBusy, 1, 0) != 0) return;
+
+        _ = Task.Run(async () =>
         {
-            if (!closing && store.GetCurrentId() == accountId && localFilesConfig.AutoConnect)
-                await ConnectLocalFilesNodeForCurrentAccountAsync();
+            try
+            {
+                var creds = jarvisStore.Load(accountId);
+                if (!creds.HasNativeNoise) return;
+                await Dispatcher.InvokeAsync(async () =>
+                {
+                    if (!closing && store.GetCurrentId() == accountId
+                        && localFilesConfig.AutoConnect
+                        && manuallyStoppedFilesNodeAccountId != accountId
+                        && museFilesNode.State is MuseNodeConnectionState.Stopped or MuseNodeConnectionState.Failed)
+                    {
+                        await ConnectLocalFilesNodeForCurrentAccountAsync(isManual: false);
+                    }
+                }).Task.Unwrap().ConfigureAwait(false);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref autoConnectFilesNodeBusy, 0);
+            }
         });
     }
 

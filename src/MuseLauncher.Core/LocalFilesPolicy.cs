@@ -1,5 +1,7 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace MuseLauncher.Core;
 
@@ -52,6 +54,20 @@ public sealed class LocalFilesNodeConfig
     public List<string> AllowedFolders { get; set; } = new();
     public List<string> BlockedFolders { get; set; } = new();
     public Dictionary<string, string> AccountClientIds { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>生成线程安全深拷贝快照，防止 UI 线程修改目录列表时后台工作线程抛并发修改异常。</summary>
+    public LocalFilesNodeConfig Clone() => new()
+    {
+        AutoConnect = AutoConnect,
+        ScopeMode = ScopeMode,
+        ApprovalMode = ApprovalMode,
+        ConfirmPermanentDeleteEvenInAuto = ConfirmPermanentDeleteEvenInAuto,
+        AllowedFolders = AllowedFolders != null ? new List<string>(AllowedFolders) : new List<string>(),
+        BlockedFolders = BlockedFolders != null ? new List<string>(BlockedFolders) : new List<string>(),
+        AccountClientIds = AccountClientIds != null
+            ? new Dictionary<string, string>(AccountClientIds, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal),
+    };
 }
 
 public static class LocalFilesConfigStore
@@ -105,11 +121,17 @@ public static class LocalFilesConfigStore
         var key = accountId.ToString();
         lock (Gate)
         {
-            if (config.AccountClientIds.TryGetValue(key, out var existing) && Guid.TryParse(existing, out var g))
+            var curIds = config.AccountClientIds;
+            if (curIds != null && curIds.TryGetValue(key, out var existing) && Guid.TryParse(existing, out var g))
                 return g.ToString("D");
             var created = Guid.NewGuid().ToString("D");
-            config.AccountClientIds[key] = created;
-            try { Save(config); } catch { }
+            // Copy-on-Write 替换字典引用，防止后台读取线程迭代 AccountClientIds 时触发并发修改异常
+            var nextIds = curIds != null
+                ? new Dictionary<string, string>(curIds, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            nextIds[key] = created;
+            config.AccountClientIds = nextIds;
+            try { Save(config.Clone()); } catch { }
             return created;
         }
     }
@@ -226,6 +248,7 @@ public sealed class LocalFilesPolicy
         new[] { "AppData", "Roaming", "gcloud" },
         new[] { "AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "Startup" },
         new[] { "AppData", "Local", "MuseLauncher" },
+        new[] { "AppData", "Roaming", "MuseLauncher" },
     };
 
     private static readonly HashSet<string> ExecutableExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -236,22 +259,129 @@ public sealed class LocalFilesPolicy
         ".py", ".pyw", ".sh", ".vb", ".msc", ".chm", ".scf", ".settingcontent-ms",
     };
 
+    public sealed class PolicyConfigSnapshot
+    {
+        public LocalFilesScopeMode ScopeMode { get; }
+        public string[] AllowedDirs { get; }
+        public string[] BlockedDirs { get; }
+
+        public PolicyConfigSnapshot(LocalFilesScopeMode scopeMode, string[] allowedDirs, string[] blockedDirs)
+        {
+            ScopeMode = scopeMode;
+            AllowedDirs = allowedDirs;
+            BlockedDirs = blockedDirs;
+        }
+    }
+
     public string HomeDirectory { get; }
-    private readonly string windowsDir;
-    private readonly string museDataDir;
+    private readonly string[] homeRoots;
+    private readonly string[] windowsDirs;
+    private readonly string[] protectedMuseDirs;
     private readonly Func<LocalFilesNodeConfig> configProvider;
 
     public LocalFilesPolicy(
         Func<LocalFilesNodeConfig> configProvider,
         string? homeDirectory = null,
         string? museDataDirectory = null,
-        string? windowsDirectory = null)
+        string? windowsDirectory = null,
+        IEnumerable<string>? extraProtectedDirs = null)
     {
         this.configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
-        HomeDirectory = NormalizeDir(homeDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-        museDataDir = NormalizeDir(museDataDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MuseLauncher"));
-        windowsDir = NormalizeDir(windowsDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        var rawHome = homeDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        HomeDirectory = NormalizeRealDir(rawHome);
+        var homeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        AddNormalizedAndReal(homeSet, rawHome);
+        if (!string.IsNullOrEmpty(HomeDirectory)) homeSet.Add(HomeDirectory);
+        homeRoots = homeSet.ToArray();
+
+        var winSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        AddNormalizedAndReal(winSet, windowsDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        windowsDirs = winSet.ToArray();
+
+        var protectedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(museDataDirectory))
+            AddNormalizedAndReal(protectedSet, museDataDirectory);
+        AddNormalizedAndReal(protectedSet, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MuseLauncher"));
+        AddNormalizedAndReal(protectedSet, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MuseLauncher"));
+        if (extraProtectedDirs != null)
+        {
+            foreach (var d in extraProtectedDirs) AddNormalizedAndReal(protectedSet, d);
+        }
+        protectedMuseDirs = protectedSet.ToArray();
+    }
+
+    /// <summary>
+    /// 捕获当前策略配置的轻量只读快照（一次展开 AllowedFolders/BlockedFolders 的词法路径与 Win32 真实路径），
+    /// 避免在 10 万级目录扫描热路径上反复 Clone 配置或解析路径。
+    /// </summary>
+    public PolicyConfigSnapshot CaptureSnapshot()
+    {
+        var cfg = configProvider();
+        return new PolicyConfigSnapshot(
+            cfg.ScopeMode,
+            ExpandFolderList(cfg.AllowedFolders),
+            ExpandFolderList(cfg.BlockedFolders));
+    }
+
+    private static string[] ExpandFolderList(List<string>? folders)
+    {
+        if (folders == null || folders.Count == 0) return Array.Empty<string>();
+        string[] raw;
+        try
+        {
+            raw = folders.ToArray();
+        }
+        catch
+        {
+            // 极端并发下重试一次读取
+            try { raw = folders.ToArray(); } catch { return Array.Empty<string>(); }
+        }
+        if (raw.Length == 0) return Array.Empty<string>();
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in raw)
+            AddNormalizedAndReal(set, item);
+        return set.Count == 0 ? Array.Empty<string>() : set.ToArray();
+    }
+
+    private static void AddNormalizedAndReal(HashSet<string> target, string? path)
+    {
+        var norm = NormalizeDir(path);
+        if (string.IsNullOrEmpty(norm)) return;
+        target.Add(norm);
+        var real = NormalizeRealDir(norm);
+        if (!string.IsNullOrEmpty(real)) target.Add(real);
+    }
+
+    /// <summary>
+    /// 将目录路径解析为 Win32 真实规范路径（展开 8.3 短文件名、SUBST 虚拟盘符与祖先联接）；
+    /// 若目标尚不存在则展开其最近存在的祖先目录，若无法访问则回退至词法规范路径。
+    /// </summary>
+    public static string NormalizeRealDir(string? path)
+    {
+        var norm = NormalizeDir(path);
+        if (string.IsNullOrEmpty(norm) || !OperatingSystem.IsWindows()) return norm;
+        var existing = norm;
+        var tail = new Stack<string>();
+        while (!string.IsNullOrEmpty(existing))
+        {
+            if (TryGetFinalPathWin32(existing, out var finalExisting, out var notFound)
+                && !string.IsNullOrEmpty(finalExisting)
+                && !finalExisting.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                var combined = finalExisting;
+                while (tail.Count > 0) combined = Path.Combine(combined, tail.Pop());
+                var real = NormalizeDir(combined);
+                return string.IsNullOrEmpty(real) ? norm : real;
+            }
+            if (!notFound) return norm;
+            var parent = Path.GetDirectoryName(existing);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, existing, StringComparison.OrdinalIgnoreCase))
+                return norm;
+            var leaf = Path.GetFileName(existing);
+            if (!string.IsNullOrEmpty(leaf)) tail.Push(leaf);
+            existing = parent;
+        }
+        return norm;
     }
 
     public static bool IsReadOnlyCommand(string command) => ReadOnlyCommands.Contains(command);
@@ -278,41 +408,117 @@ public sealed class LocalFilesPolicy
     {
         if (bytes.IsEmpty) return false;
         var len = Math.Min(bytes.Length, 4096);
-        var text = Encoding.UTF8.GetString(bytes[..len]);
+        var slice = bytes[..len];
+        string text;
+        // 识别 UTF-16 LE/BE BOM 与无 BOM UTF-16，以及 UTF-8 BOM（避免导出密码 CSV 靠编码/BOM 绕过）
+        if (slice.Length >= 4 && slice[0] == 0xFF && slice[1] == 0xFE && slice[2] == 0x00 && slice[3] == 0x00)
+        {
+            text = Encoding.UTF32.GetString(slice[4..]);
+        }
+        else if (slice.Length >= 2 && slice[0] == 0xFF && slice[1] == 0xFE)
+        {
+            text = Encoding.Unicode.GetString(slice[2..]);
+        }
+        else if (slice.Length >= 2 && slice[0] == 0xFE && slice[1] == 0xFF)
+        {
+            text = Encoding.BigEndianUnicode.GetString(slice[2..]);
+        }
+        else if (slice.Length >= 3 && slice[0] == 0xEF && slice[1] == 0xBB && slice[2] == 0xBF)
+        {
+            text = Encoding.UTF8.GetString(slice[3..]);
+        }
+        else if (LooksLikeUtf16LeWithoutBom(slice))
+        {
+            text = Encoding.Unicode.GetString(slice);
+        }
+        else if (LooksLikeUtf16BeWithoutBom(slice))
+        {
+            text = Encoding.BigEndianUnicode.GetString(slice);
+        }
+        else
+        {
+            text = Encoding.UTF8.GetString(slice);
+        }
+
         var nl = text.IndexOfAny(new[] { '\r', '\n' });
-        var header = (nl >= 0 ? text[..nl] : text).Trim().ToLowerInvariant();
+        var header = (nl >= 0 ? text[..nl] : text).Trim('\uFEFF', '\0', ' ', '\t').ToLowerInvariant();
         if (header.Length < 10 || !header.Contains(',')) return false;
-        var cols = header.Split(',').Select(c => c.Trim(' ', '"', '\'')).ToHashSet(StringComparer.Ordinal);
+        var cols = header.Split(',')
+            .Select(c => c.Trim('\uFEFF', '\0', ' ', '\t', '"', '\''))
+            .ToHashSet(StringComparer.Ordinal);
         var hasPwd = cols.Contains("password") || cols.Contains("login_password");
         var hasUser = cols.Contains("username") || cols.Contains("login_username") || cols.Contains("login name");
         return hasPwd && hasUser;
     }
 
-    public (string? CanonicalPath, string? ErrorCode, string? ErrorMessage) ValidatePath(string? rawPath)
+    private static bool LooksLikeUtf16LeWithoutBom(ReadOnlySpan<byte> s)
+    {
+        if (s.Length < 12) return false;
+        var sample = Math.Min(s.Length & ~1, 64);
+        var oddZero = 0;
+        var evenZero = 0;
+        for (var i = 0; i < sample; i += 2)
+        {
+            if (s[i] == 0) evenZero++;
+            if (s[i + 1] == 0) oddZero++;
+        }
+        var pairs = sample / 2;
+        return oddZero >= pairs * 3 / 4 && evenZero == 0;
+    }
+
+    private static bool LooksLikeUtf16BeWithoutBom(ReadOnlySpan<byte> s)
+    {
+        if (s.Length < 12) return false;
+        var sample = Math.Min(s.Length & ~1, 64);
+        var oddZero = 0;
+        var evenZero = 0;
+        for (var i = 0; i < sample; i += 2)
+        {
+            if (s[i] == 0) evenZero++;
+            if (s[i + 1] == 0) oddZero++;
+        }
+        var pairs = sample / 2;
+        return evenZero >= pairs * 3 / 4 && oddZero == 0;
+    }
+
+    public (string? CanonicalPath, string? ErrorCode, string? ErrorMessage) ValidatePath(
+        string? rawPath,
+        bool rejectTopLevelReparsePoint = false)
     {
         if (string.IsNullOrWhiteSpace(rawPath))
             return (null, "invalid_params", "path is required.");
 
-        var p = rawPath.Trim();
-        if (p.IndexOf('\0') >= 0)
-            return (null, "invalid_params", "path contains invalid control characters.");
+        var trimmed = rawPath.Trim();
+        foreach (var ch in trimmed)
+        {
+            if (ch == '\0' || ch < 0x20)
+                return (null, "invalid_params", "path contains invalid control characters.");
+        }
 
-        // 拒绝网络共享、设备路径与 NTFS Alternate Data Streams
-        if (p.StartsWith(@"\\", StringComparison.Ordinal) || p.StartsWith("//", StringComparison.Ordinal))
+        // 先统一斜杠再拦截 UNC / 混合斜杠 / 设备路径，彻底杜绝 \/host、/\host、~/\\host 触发系统直连 SMB/WebDAV
+        var p = trimmed.Replace('/', '\\');
+        if (p.StartsWith(@"\\", StringComparison.Ordinal))
             return (null, "invalid_params", "path must be an absolute local path; network shares and device paths are refused.");
 
-        // 展开 ~ 到 HomeDirectory
+        // 展开 ~ 到 HomeDirectory（拒绝 ~/ 后面紧跟根路径或盘符）
         if (p == "~")
+        {
             p = HomeDirectory;
-        else if (p.StartsWith("~/", StringComparison.Ordinal) || p.StartsWith(@"~\", StringComparison.Ordinal))
-            p = Path.Combine(HomeDirectory, p[2..].Replace('/', Path.DirectorySeparatorChar));
+        }
+        else if (p.StartsWith(@"~\", StringComparison.Ordinal))
+        {
+            var rest = p[2..];
+            if (rest.StartsWith(@"\", StringComparison.Ordinal) || Path.IsPathRooted(rest) || rest.Contains(':'))
+                return (null, "invalid_params", "path after ~/ must be a safe relative local path.");
+            p = Path.Combine(HomeDirectory, rest);
+        }
 
-        // 校验绝对本地路径且不含 ADS（盘符后的冒号）
-        if (!Path.IsPathFullyQualified(p))
+        // 强制必须为驱动器盘符本地绝对路径（如 C:\...），禁止相对路径、盘符相对路径 C:foo、UNC 与设备路径
+        if (!IsDriveLetterAbsolutePath(p))
             return (null, "invalid_params", $"path must be an absolute local path such as {HomeDirectory}\\Documents\\notes.txt (~ is the user's profile folder).");
 
-        var afterDrive = p.Length >= 2 && p[1] == ':' ? p[2..] : p;
-        if (afterDrive.Contains(':'))
+        // 拒绝 NTFS Alternate Data Streams（盘符后的冒号）
+        if (p[2..].Contains(':'))
             return (null, "invalid_params", "alternate data streams are refused.");
 
         string canonical;
@@ -326,37 +532,88 @@ public sealed class LocalFilesPolicy
             return (null, "invalid_params", "path is not a valid Windows path.");
         }
 
-        // 检查保留设备名
-        foreach (var seg in SplitSegments(canonical))
-        {
-            var baseSeg = seg.Contains('.') ? seg[..seg.IndexOf('.')] : seg;
-            if (DeviceNames.Contains(baseSeg))
-                return (null, "invalid_params", "Windows device names are refused.");
-        }
+        if (!IsDriveLetterAbsolutePath(canonical) || canonical.StartsWith(@"\\", StringComparison.Ordinal))
+            return (null, "invalid_params", "path must resolve to a local drive path.");
 
-        // 若存在符号链接/目录联接，一并校验其真实最终目标，防止 symlink 越狱
-        var finalTarget = TryResolveFinalTarget(canonical);
-        var deny = CheckDenylistAndScope(canonical);
+        // 检查保留设备名
+        if (HasReservedDeviceName(canonical))
+            return (null, "invalid_params", "Windows device names are refused.");
+
+        var snap = CaptureSnapshot();
+
+        // 第一关（零磁盘 I/O）：先在词法路径上做黑名单与作用域校验，未通过前绝不触盘
+        var deny = CheckDenylistAndScope(canonical, snap);
         if (deny != null) return (null, deny.Value.Code, deny.Value.Message);
 
-        if (!string.IsNullOrEmpty(finalTarget) && !string.Equals(finalTarget, canonical, StringComparison.OrdinalIgnoreCase))
+        // 写/改/删/移/复制类操作：在解析并覆写 canonical=resolved 之前，严禁顶层路径本身为符号链接或 NTFS Junction
+        // （否则 files.delete("~/LinkToDocs") 会被覆写为真实目标路径并销毁整个 ~/Documents）
+        if (rejectTopLevelReparsePoint && IsLexicalReparsePoint(canonical))
+            return (null, "permission_denied", "Refusing to modify, move, copy, or delete a symbolic link or junction.");
+
+        // 第二关（Win32 真实规范路径解析，Fail-Closed）：
+        // 穿透全部祖先目录 NTFS Junction / Symlink（如 ~/Local Settings、~/Application Data）与 8.3 短文件名
+        var (resolved, resolveErrCode, resolveErrMsg) = ResolveRealFinalPathFailClosed(canonical);
+        if (resolveErrCode != null)
+            return (null, resolveErrCode, resolveErrMsg);
+
+        if (!string.IsNullOrEmpty(resolved))
         {
-            if (finalTarget.StartsWith(@"\\", StringComparison.Ordinal))
-                return (null, "permission_denied", "That path leads to a network location, which the agent cannot use.");
-            var targetDeny = CheckDenylistAndScope(finalTarget);
-            if (targetDeny != null) return (null, targetDeny.Value.Code, targetDeny.Value.Message);
+            if (resolved.StartsWith(@"\\", StringComparison.Ordinal) || !IsDriveLetterAbsolutePath(resolved))
+                return (null, "permission_denied", "That path leads to a network or non-local location, which the agent cannot use.");
+            if (HasReservedDeviceName(resolved))
+                return (null, "invalid_params", "Windows device names are refused.");
+            if (!string.Equals(resolved, canonical, StringComparison.OrdinalIgnoreCase))
+            {
+                var targetDeny = CheckDenylistAndScope(resolved, snap);
+                if (targetDeny != null) return (null, targetDeny.Value.Code, targetDeny.Value.Message);
+                canonical = resolved;
+            }
         }
 
         return (canonical, null, null);
     }
 
-    public (string Code, string Message)? CheckDenylistOnly(string canonical)
+    private static bool IsLexicalReparsePoint(string path)
     {
-        if (!string.IsNullOrEmpty(windowsDir) && IsWithin(canonical, windowsDir))
-            return ("permission_denied", "The Windows folder is off-limits to the agent.");
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            return (attrs & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        catch { return false; }
+    }
 
-        if (!string.IsNullOrEmpty(museDataDir) && IsWithin(canonical, museDataDir))
-            return ("permission_denied", "Muse's own data is off-limits to the agent.");
+    private static bool IsDriveLetterAbsolutePath(string p)
+        => p.Length >= 3 && char.IsAsciiLetter(p[0]) && p[1] == ':' && p[2] == '\\';
+
+    private static bool HasReservedDeviceName(string canonical)
+    {
+        foreach (var seg in SplitSegments(canonical))
+        {
+            if (seg.Length >= 2 && seg[1] == ':') continue;
+            var cleaned = seg.TrimEnd(' ', '.');
+            var dot = cleaned.IndexOf('.');
+            var baseSeg = dot >= 0 ? cleaned[..dot] : cleaned;
+            if (DeviceNames.Contains(baseSeg)) return true;
+        }
+        return false;
+    }
+
+    public (string Code, string Message)? CheckDenylistOnly(string canonical, PolicyConfigSnapshot? snapshot = null)
+    {
+        foreach (var winDir in windowsDirs)
+        {
+            if (IsWithin(canonical, winDir))
+                return ("permission_denied", "The Windows folder is off-limits to the agent.");
+        }
+
+        foreach (var museDir in protectedMuseDirs)
+        {
+            if (IsWithin(canonical, museDir))
+                return ("permission_denied", "Muse's own data is off-limits to the agent.");
+        }
 
         var segs = SplitSegments(canonical);
         for (var i = 0; i < segs.Length; i++)
@@ -402,54 +659,168 @@ public sealed class LocalFilesPolicy
             }
         }
 
-        // 用户自定义屏蔽目录
-        var cfg = configProvider();
-        foreach (var blk in cfg.BlockedFolders)
+        // 用户自定义屏蔽目录：优先复用外部传入的轻量快照，零 Clone 开销；仅拦截位于屏蔽目录内部的路径
+        var blockedDirs = snapshot != null
+            ? snapshot.BlockedDirs
+            : ExpandFolderList(configProvider().BlockedFolders);
+        foreach (var normBlk in blockedDirs)
         {
-            var normBlk = NormalizeDir(blk);
-            if (!string.IsNullOrEmpty(normBlk) && (IsWithin(canonical, normBlk) || IsWithin(normBlk, canonical)))
-                return ("permission_denied", "That path is in or encloses a folder the user blocked in Muse.");
+            if (IsWithin(canonical, normBlk))
+                return ("permission_denied", "That path is in a folder the user blocked in Muse.");
         }
 
         return null;
     }
 
-    private (string Code, string Message)? CheckDenylistAndScope(string canonical)
+    private (string Code, string Message)? CheckDenylistAndScope(string canonical, PolicyConfigSnapshot snap)
     {
-        var denied = CheckDenylistOnly(canonical);
+        var denied = CheckDenylistOnly(canonical, snap);
         if (denied != null) return denied;
 
-        var cfg = configProvider();
-        if (cfg.ScopeMode == LocalFilesScopeMode.AllowlistOnly)
+        if (snap.ScopeMode == LocalFilesScopeMode.AllowlistOnly)
         {
-            var allowed = cfg.AllowedFolders
-                .Select(NormalizeDir)
-                .Where(d => !string.IsNullOrEmpty(d))
-                .Any(root => IsWithin(canonical, root));
-            if (!allowed)
-                return ("permission_denied", "That path is outside the user's allowed folders in Muse.");
-            return null;
+            foreach (var root in snap.AllowedDirs)
+            {
+                if (IsWithin(canonical, root)) return null;
+            }
+            return ("permission_denied", "That path is outside the user's allowed folders in Muse.");
         }
 
         // 默认 UserHomeWithDenylist：允许 HomeDirectory 以及用户额外授权的目录
-        if (IsWithin(canonical, HomeDirectory))
-            return null;
-        if (cfg.AllowedFolders.Select(NormalizeDir).Where(d => !string.IsNullOrEmpty(d)).Any(root => IsWithin(canonical, root)))
-            return null;
+        foreach (var homeRoot in homeRoots)
+        {
+            if (IsWithin(canonical, homeRoot)) return null;
+        }
+        foreach (var root in snap.AllowedDirs)
+        {
+            if (IsWithin(canonical, root)) return null;
+        }
 
         return ("permission_denied", $"That path is outside the user profile folder ({HomeDirectory}) and allowed folders.");
     }
 
-    /// <summary>检查目录是否包住了任何用户屏蔽目录或 Muse 自身目录，防止整目录删除/移动绕过。</summary>
-    public bool EnclosesProtectedRoot(string canonicalDir)
+    /// <summary>
+    /// 检查目录是否等于/包住了任何根目录、屏蔽目录、Muse 自身数据目录或敏感凭据路径前缀（如 ~/.claude、~/.codex、~/AppData/Roaming/Telegram Desktop），
+    /// 防止整目录 rename 洗白凭据或整目录 trash/delete 破坏根目录与黑名单项。
+    /// </summary>
+    public bool EnclosesProtectedRoot(string canonicalDir, PolicyConfigSnapshot? snapshot = null)
     {
-        if (!string.IsNullOrEmpty(museDataDir) && IsWithin(museDataDir, canonicalDir)) return true;
-        if (!string.IsNullOrEmpty(windowsDir) && IsWithin(windowsDir, canonicalDir)) return true;
-        var cfg = configProvider();
-        foreach (var blk in cfg.BlockedFolders)
+        if (string.IsNullOrWhiteSpace(canonicalDir)) return true;
+        foreach (var homeRoot in homeRoots)
         {
-            var nb = NormalizeDir(blk);
-            if (!string.IsNullOrEmpty(nb) && IsWithin(nb, canonicalDir)) return true;
+            if (IsWithin(homeRoot, canonicalDir)) return true;
+        }
+        foreach (var winDir in windowsDirs)
+        {
+            if (IsWithin(winDir, canonicalDir)) return true;
+        }
+        foreach (var museDir in protectedMuseDirs)
+        {
+            if (IsWithin(museDir, canonicalDir)) return true;
+        }
+
+        var snap = snapshot ?? CaptureSnapshot();
+        foreach (var na in snap.AllowedDirs)
+        {
+            if (IsWithin(na, canonicalDir)) return true;
+        }
+        foreach (var nb in snap.BlockedDirs)
+        {
+            if (IsWithin(nb, canonicalDir)) return true;
+        }
+
+        // 拦截对任一 DeniedPathRuns 前缀目录或 DeniedComponents 目录执行移动/重命名/删除（如 ~/.claude、~/.docker、~/AppData）
+        var segs = SplitSegments(canonicalDir);
+        foreach (var seg in segs)
+        {
+            if (DeniedComponents.Contains(seg)) return true;
+        }
+        foreach (var run in DeniedPathRuns)
+        {
+            if (EndsWithRunPrefix(segs, run)) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 有界检查目录子树中是否存在受保护/凭据子项或符号链接/联接（防止整目录 rename/delete/trash 夹带 .env/.ssh/软链）。
+    /// </summary>
+    public (string Code, string Message)? CheckSubtreeSafeForMutation(string canonicalDir, int maxScanItems = CopyMaxItems)
+    {
+        var snap = CaptureSnapshot();
+        if (EnclosesProtectedRoot(canonicalDir, snap))
+            return ("permission_denied", "That folder encloses a protected, credential, root, or blocked folder.");
+
+        try
+        {
+            var dirInfo = new DirectoryInfo(canonicalDir);
+            if (!dirInfo.Exists) return null;
+            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                return ("permission_denied", "Moving or deleting symbolic links or junctions as folders is refused.");
+
+            var queue = new Queue<(DirectoryInfo Dir, int Depth)>();
+            queue.Enqueue((dirInfo, 0));
+            var scanned = 0;
+
+            while (queue.Count > 0)
+            {
+                var (cur, depth) = queue.Dequeue();
+                if (depth > 64)
+                    return ("permission_denied", "Folder nesting is too deep to verify safely.");
+
+                IEnumerable<FileSystemInfo> items;
+                try { items = cur.EnumerateFileSystemInfos(); }
+                catch (UnauthorizedAccessException)
+                {
+                    return ("permission_denied", "Folder contains inaccessible entries and cannot be moved or deleted as a whole.");
+                }
+
+                foreach (var fsi in items)
+                {
+                    scanned++;
+                    if (scanned > maxScanItems)
+                        return ("invalid_params", $"Folder has over {maxScanItems} items and cannot be moved or deleted safely as a whole.");
+                    if ((fsi.Attributes & FileAttributes.ReparsePoint) != 0)
+                        return ("permission_denied", "That folder contains a symbolic link or junction, so it cannot be moved or deleted as a whole.");
+
+                    var full = NormalizeDir(fsi.FullName);
+                    if (CheckDenylistOnly(full, snap) != null)
+                        return ("permission_denied", "That folder contains protected or credential items and cannot be moved or deleted as a whole.");
+
+                    if (fsi is DirectoryInfo subDir)
+                    {
+                        if (EnclosesProtectedRoot(full, snap))
+                            return ("permission_denied", "That folder encloses a protected or credential folder.");
+                        queue.Enqueue((subDir, depth + 1));
+                    }
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return ("permission_denied", "Windows denied access while verifying folder contents.");
+        }
+        return null;
+    }
+
+    private static bool EndsWithRunPrefix(string[] segments, string[] run)
+    {
+        if (segments.Length == 0 || run.Length == 0) return false;
+        var maxPrefix = Math.Min(segments.Length, run.Length);
+        for (var k = 1; k <= maxPrefix; k++)
+        {
+            var start = segments.Length - k;
+            var match = true;
+            for (var j = 0; j < k; j++)
+            {
+                if (!string.Equals(segments[start + j], run[j], StringComparison.OrdinalIgnoreCase))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
         }
         return false;
     }
@@ -497,41 +868,159 @@ public sealed class LocalFilesPolicy
         return false;
     }
 
-    private static string? TryResolveFinalTarget(string path)
+    // ------------------- Win32 真实路径解析（穿透全部祖先 Junction/Symlink 与 8.3 短文件名，Fail-Closed） ------------------- //
+
+    private const uint FileShareAll = 0x00000001 | 0x00000002 | 0x00000004;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileNameNormalized = 0x0;
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathNameW(
+        string lpszShortPath,
+        [Out] char[] lpszLongPath,
+        uint cchBuffer);
+
+    /// <summary>
+    /// 使用 Win32 GetFinalPathNameByHandleW 解析真实最终路径（同时展开所有祖先目录 NTFS Junction / Symlink 与 8.3 短文件名）。
+    /// 当目标路径尚不存在时，定位最近存在的祖先目录并对其执行真实路径解析，再拼回剩余子路径；
+    /// 若存在任一重解析点或路径无法安全解析，严格 Fail-Closed 返回 permission_denied，绝不吞异常放行。
+    /// </summary>
+    private static (string? ResolvedPath, string? ErrorCode, string? ErrorMessage) ResolveRealFinalPathFailClosed(string canonical)
     {
-        try
+        if (!OperatingSystem.IsWindows())
+            return (canonical, null, null);
+
+        // 先检查每一级已存在的祖先段是否存在重解析点或拒绝访问的联接
+        var existing = canonical;
+        var missingTailParts = new Stack<string>();
+        while (!string.IsNullOrEmpty(existing))
         {
-            if (File.Exists(path))
+            if (TryGetFinalPathWin32(existing, out var finalExisting, out var notFound))
             {
-                var target = File.ResolveLinkTarget(path, returnFinalTarget: true);
-                if (target != null) return NormalizeDir(target.FullName);
+                if (finalExisting == null)
+                    return (null, "permission_denied", "Failed to resolve the real path of a link or folder.");
+                if (finalExisting.StartsWith(@"\\", StringComparison.Ordinal))
+                    return (null, "permission_denied", "That path leads to a network location, which the agent cannot use.");
+
+                var combined = finalExisting;
+                while (missingTailParts.Count > 0)
+                    combined = Path.Combine(combined, missingTailParts.Pop());
+                var norm = NormalizeDir(combined);
+                if (string.IsNullOrEmpty(norm))
+                    return (null, "permission_denied", "Resolved path is invalid.");
+                return (norm, null, null);
             }
-            else if (Directory.Exists(path))
+
+            if (!notFound)
             {
-                var target = Directory.ResolveLinkTarget(path, returnFinalTarget: true);
-                if (target != null) return NormalizeDir(target.FullName);
+                // 存在但无法打开元数据句柄（例如悬挂软链、循环联接、无权解析的重解析点）→ 强制 Fail-Closed
+                return (null, "permission_denied", "That path contains a link, junction, or protected folder that could not be verified safely.");
             }
-            else
+
+            var parent = Path.GetDirectoryName(existing);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, existing, StringComparison.OrdinalIgnoreCase))
             {
-                // 文件尚不存在时检查最近存在的父目录是否为符号链接
-                var cur = Path.GetDirectoryName(path);
-                while (!string.IsNullOrEmpty(cur))
-                {
-                    if (Directory.Exists(cur))
-                    {
-                        var target = Directory.ResolveLinkTarget(cur, returnFinalTarget: true);
-                        if (target != null)
-                        {
-                            var rel = Path.GetRelativePath(cur, path);
-                            return NormalizeDir(Path.Combine(target.FullName, rel));
-                        }
-                        break;
-                    }
-                    cur = Path.GetDirectoryName(cur);
-                }
+                // 驱动器根目录本身不可访问或不存在
+                return (canonical, null, null);
             }
+            var leaf = Path.GetFileName(existing);
+            if (!string.IsNullOrEmpty(leaf)) missingTailParts.Push(leaf);
+            existing = parent;
         }
-        catch { }
-        return null;
+
+        return (canonical, null, null);
+    }
+
+    private static bool TryGetFinalPathWin32(string path, out string? normalizedFinal, out bool notFound)
+    {
+        normalizedFinal = null;
+        notFound = false;
+
+        using var handle = CreateFileW(
+            path,
+            dwDesiredAccess: 0, // 仅元数据访问，可在不读内容情况下解析 ~/Local Settings 等带 DENY LIST_DIRECTORY ACL 的内置联接
+            dwShareMode: FileShareAll,
+            lpSecurityAttributes: IntPtr.Zero,
+            dwCreationDisposition: OpenExisting,
+            dwFlagsAndAttributes: FileFlagBackupSemantics,
+            hTemplateFile: IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            var err = Marshal.GetLastWin32Error();
+            if (err == ErrorFileNotFound || err == ErrorPathNotFound)
+            {
+                // 检查该路径本身是不是悬挂的符号链接/联接（CreateFileW 跟随目标会报 FileNotFound，但该路径项本身存在 ReparsePoint 属性）
+                try
+                {
+                    var attrs = File.GetAttributes(path);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        notFound = false;
+                        return false;
+                    }
+                }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+                catch
+                {
+                    notFound = false;
+                    return false;
+                }
+                notFound = true;
+                return false;
+            }
+            return false;
+        }
+
+        var buf = new char[1024];
+        var len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, FileNameNormalized);
+        if (len == 0) return false;
+        if (len >= buf.Length)
+        {
+            buf = new char[len + 1];
+            len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, FileNameNormalized);
+            if (len == 0 || len >= buf.Length) return false;
+        }
+
+        var rawFinal = new string(buf, 0, (int)len);
+        if (rawFinal.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            normalizedFinal = @"\\" + rawFinal[8..];
+            return true;
+        }
+        if (rawFinal.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            rawFinal = rawFinal[4..];
+        }
+
+        // 兜底再走一次 GetLongPathNameW 确保 8.3 短文件名完全展开
+        var longBuf = new char[Math.Max(1024, rawFinal.Length + 256)];
+        var longLen = GetLongPathNameW(rawFinal, longBuf, (uint)longBuf.Length);
+        if (longLen > 0 && longLen < longBuf.Length)
+            rawFinal = new string(longBuf, 0, (int)longLen);
+
+        normalizedFinal = NormalizeDir(rawFinal);
+        return !string.IsNullOrEmpty(normalizedFinal);
     }
 }

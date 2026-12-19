@@ -29,6 +29,8 @@ public sealed class AccountWebHost : IAsyncDisposable
     private readonly TaskCompletionSource<bool> browserExited =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly string profileDirectory;
+    private readonly string localBrowserSessionNonce = Guid.NewGuid().ToString("N");
+    private bool localBrowserObserverEnabled;
     private CoreWebView2Environment? environment;
     private LoopbackProxyBridge? proxyBridge;
     private SingBoxProcessBridge? singBoxBridge;
@@ -223,7 +225,7 @@ public sealed class AccountWebHost : IAsyncDisposable
                 await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     JarvisSessionStore.BuildAutoCaptureScript());
                 await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
-                    LocalBrowserAgentProtocol.BuildMuseReplyObserverScript());
+                    LocalBrowserAgentProtocol.BuildMuseReplyObserverScript(host.localBrowserSessionNonce));
             }
             catch { }
             host.AttachEvents();
@@ -343,16 +345,19 @@ public sealed class AccountWebHost : IAsyncDisposable
         };
     }
 
-    internal async Task<bool> SetLocalBrowserObserverEnabledAsync(bool enabled)
+    internal async Task<bool> SetLocalBrowserObserverEnabledAsync(bool enabled, int cooldownMs = 0, bool resetBaseline = false)
     {
+        localBrowserObserverEnabled = enabled;
         if (disposing || Control.CoreWebView2 == null) return false;
         var current = Control.CoreWebView2.Source ?? CurrentUrl;
         if (!MuseUrlHelper.IsMusePage(current)) return false;
         try
         {
             var flag = enabled ? "true" : "false";
+            var resetFlag = resetBaseline ? "true" : "false";
+            var cd = Math.Max(0, cooldownMs);
             var res = await Control.CoreWebView2.ExecuteScriptAsync(
-                $"try{{window.__museLocalBrowserObserver?window.__museLocalBrowserObserver.setEnabled({flag}):'missing'}}catch(e){{'err'}}");
+                $"try{{window.__museLocalBrowserObserver?window.__museLocalBrowserObserver.setEnabled({flag},{cd},{resetFlag}):'missing'}}catch(e){{'err'}}");
             return res.Contains(enabled ? "on" : "off", StringComparison.OrdinalIgnoreCase);
         }
         catch { return false; }
@@ -365,22 +370,19 @@ public sealed class AccountWebHost : IAsyncDisposable
         if (!MuseUrlHelper.IsMusePage(current)) return "wrong_host";
         try
         {
+            if (autoSubmit)
+            {
+                // 若当前处于空白新对话页，允许发送后单次 SPA pushState 到 /c/<id> 不触发 2.5s 静默冷却
+                try
+                {
+                    await Control.CoreWebView2.ExecuteScriptAsync(
+                        "try{if(window.__museLocalBrowserObserver&&window.__museLocalBrowserObserver.markOutgoingSend)window.__museLocalBrowserObserver.markOutgoingSend();}catch(e){}");
+                }
+                catch { }
+            }
             var raw = await Control.CoreWebView2.ExecuteScriptAsync(
                 LocalBrowserAgentProtocol.BuildSendChatMessageScript(text, autoSubmit));
-            var status = raw?.Trim('"') ?? "";
-            if (autoSubmit && status == "sent")
-            {
-                _ = Task.Delay(400).ContinueWith(_ =>
-                {
-                    if (disposing) return;
-                    Control.Dispatcher.BeginInvoke(() =>
-                    {
-                        if (!disposing && Control.CoreWebView2 != null && MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source ?? ""))
-                            _ = Control.CoreWebView2.ExecuteScriptAsync("try{if(window.__museLocalBrowserObserver)window.__museLocalBrowserObserver.seedExisting();}catch(e){}");
-                    });
-                });
-            }
-            return status;
+            return raw?.Trim('"') ?? "";
         }
         catch (Exception ex) { return "err:" + ex.Message; }
     }
@@ -449,6 +451,7 @@ public sealed class AccountWebHost : IAsyncDisposable
                 if (autoApproveLevel > AutoApproveHelper.LevelOff) _ = ApplyAutoApproveLevelAsync(autoApproveLevel);
                 if (taskBoardEnabled) _ = ApplyTaskBoardAsync(true);
                 if (!string.IsNullOrEmpty(activePoolId)) _ = ApplyPoolBridgeAsync(activePoolId, activePoolName);
+                if (localBrowserObserverEnabled) _ = SetLocalBrowserObserverEnabledAsync(true, cooldownMs: 2500, resetBaseline: true);
                 _ = core.ExecuteScriptAsync("try{if(window.__museJarvisRescan)window.__museJarvisRescan();}catch(e){}");
                 _ = ScheduleMuseAvatarExtractAsync();
             }
@@ -462,26 +465,45 @@ public sealed class AccountWebHost : IAsyncDisposable
             try { raw = e.TryGetWebMessageAsString(); }
             catch { raw = e.WebMessageAsJson; }
             if (string.IsNullOrWhiteSpace(raw)) return;
-            if (raw.Contains("__musePool", StringComparison.Ordinal))
+
+            // 严格按顶层 JSON 键路由（避免消息内容含 "__musePool"/"__museAvatar" 子串时劫持路由），并强验 LocalBrowser 单次会话 nonce
+            try
             {
-                PoolEventReceived?.Invoke(this, raw);
-                return;
+                using var doc = JsonDocument.Parse(raw);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("__museLocalBrowser", out var lbEl) && lbEl.ValueKind == JsonValueKind.True)
+                    {
+                        var msgNonce = root.TryGetProperty("nonce", out var nEl) && nEl.ValueKind == JsonValueKind.String
+                            ? (nEl.GetString() ?? "") : "";
+                        if (!string.Equals(msgNonce, localBrowserSessionNonce, StringComparison.Ordinal))
+                            return;
+                        LocalBrowserEventReceived?.Invoke(this, raw);
+                        return;
+                    }
+                    if (root.TryGetProperty("__museJarvis", out var jvEl) && jvEl.ValueKind == JsonValueKind.True)
+                    {
+                        JarvisEventReceived?.Invoke(this, raw);
+                        return;
+                    }
+                    if (root.TryGetProperty("__musePool", out var plEl) && plEl.ValueKind == JsonValueKind.True)
+                    {
+                        PoolEventReceived?.Invoke(this, raw);
+                        return;
+                    }
+                    if (root.TryGetProperty("__museAvatar", out var avEl) && avEl.ValueKind == JsonValueKind.True)
+                    {
+                        MuseAvatarReceived?.Invoke(this, raw);
+                        return;
+                    }
+                }
             }
-            if (raw.Contains("__museAvatar", StringComparison.Ordinal))
+            catch
             {
-                MuseAvatarReceived?.Invoke(this, raw);
-                return;
+                // 非 JSON 负载仅允许兼容任务看板文本消息
             }
-            if (raw.Contains("\"__museJarvis\"", StringComparison.Ordinal))
-            {
-                JarvisEventReceived?.Invoke(this, raw);
-                return;
-            }
-            if (raw.Contains("\"__museLocalBrowser\"", StringComparison.Ordinal))
-            {
-                LocalBrowserEventReceived?.Invoke(this, raw);
-                return;
-            }
+
             if (taskBoardEnabled)
                 TaskEventReceived?.Invoke(this, raw);
         };
@@ -1446,6 +1468,7 @@ public sealed class AccountWebHost : IAsyncDisposable
         PoolEventReceived = null;
         MuseAvatarReceived = null;
         JarvisEventReceived = null;
+        LocalBrowserEventReceived = null;
         JarvisNativeRequestObserved = null;
         DownloadCompleted = null;
         SharedFeedCompleted = null;

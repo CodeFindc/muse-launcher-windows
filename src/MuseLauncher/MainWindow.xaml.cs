@@ -763,7 +763,18 @@ public partial class MainWindow : Window
         var subStore = ProxySubscriptionDialogs.CreateDefaultStore();
         ProxySubscriptionDialogs.ShowManageDialog(
             this, subStore, store, cur?.Proxy, palette,
-            onChanged: () => RenderAccounts());
+            onChanged: () =>
+            {
+                RenderAccounts();
+                var staleIds = LocalBrowserCatalog.CloseLaunchedBrowsersWithStaleProxy(id =>
+                {
+                    var a = store.FindById(id);
+                    return a == null ? null : ((a.Proxy ?? "").Trim(), a.ForceProxy);
+                });
+                foreach (var sid in staleIds)
+                    localBrowserWindow?.OnAccountInvalidated(sid);
+                _ = RestartOrStopFilesNodeForProxyOrAccountChangeAsync(affectedAccountId: null);
+            });
     }
 
     private void OnMuseAvatarReceived(AccountWebHost host, string rawJson)
@@ -1315,6 +1326,7 @@ public partial class MainWindow : Window
             viewState.BindHost(id, version);
             viewState.SetError(id, version, null);
             RefreshVisibleState();
+            localBrowserWindow?.SyncActiveAccountHeader();
             if (!host.HasNavigated) host.Navigate(startUrl);
             else if (host.Errored || reload) host.Reload();
             else _ = HideSplashAfterDelayAsync(id, version,
@@ -1394,6 +1406,9 @@ public partial class MainWindow : Window
                 RefreshVisibleState();
             }
             await sessions.InvalidateAsync(id);
+            LocalBrowserCatalog.CloseLaunchedBrowsersForAccount(id);
+            localBrowserWindow?.OnAccountInvalidated(id);
+            await RestartOrStopFilesNodeForProxyOrAccountChangeAsync(id, deleted: true);
             // 落盘成功后才删目录，保存失败不会留下“账号仍在、登录数据已删”的状态。
             store.Remove(id);
             AvatarStore.DeleteImage(existing.AvatarImage);
@@ -1502,6 +1517,7 @@ public partial class MainWindow : Window
         finally
         {
             HatchNativeChannel.EvictIdleConnectionsAsync(forceAll: true);
+            LocalBrowserCatalog.CloseAllLaunchedBrowsers();
             AttachmentStagingHelper.WipeAllStagingFiles(AttachmentStagingHelper.DefaultStagingDirectory);
             closed = true;
             // 空会话可能同步完成清理；等当前 Closing 事件返回后再关闭。
@@ -1834,7 +1850,13 @@ public partial class MainWindow : Window
         if (credentialTransferBusy || !changingAccounts.Add(id)) return;
         var wasCurrent = store.GetCurrentId() == id;
         if (wasCurrent) { transition?.Cancel(); viewState.Clear(); RefreshVisibleState(); }
-        try { await sessions.InvalidateAsync(id); }
+        try
+        {
+            await sessions.InvalidateAsync(id);
+            LocalBrowserCatalog.CloseLaunchedBrowsersForAccount(id);
+            localBrowserWindow?.OnAccountInvalidated(id);
+            await RestartOrStopFilesNodeForProxyOrAccountChangeAsync(id, deleted: false);
+        }
         finally { changingAccounts.Remove(id); }
         if (wasCurrent && !closing && store.GetCurrentId() == id) await SwitchTo(id, animate: true);
     }

@@ -181,7 +181,11 @@ public sealed class SingBoxProcessBridge : IAsyncDisposable, IDisposable
                 var actualHex = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
                 var expectedNorm = expectedSha256Hex.Trim().ToLowerInvariant();
                 if (!string.Equals(actualHex, expectedNorm, StringComparison.Ordinal))
-                    throw new InvalidDataException($"sing-box 安装包 SHA-256 校验不匹配（期望 {expectedNorm[..12]}…，实际 {actualHex[..12]}…）");
+                {
+                    var expPrefix = expectedNorm[..Math.Min(12, expectedNorm.Length)];
+                    var actPrefix = actualHex[..Math.Min(12, actualHex.Length)];
+                    throw new InvalidDataException($"sing-box 安装包 SHA-256 校验不匹配（期望 {expPrefix}…，实际 {actPrefix}…）");
+                }
             }
 
             using (var archive = ZipFile.OpenRead(stagedZip))
@@ -219,7 +223,7 @@ public sealed class SingBoxProcessBridge : IAsyncDisposable, IDisposable
                     throw new InvalidDataException("sing-box.exe 为空文件");
             }
 
-            File.Move(stagedExe, destFull, overwrite: true);
+            ReplaceExecutableSafely(stagedExe, destFull);
             return destFull;
         }
         finally
@@ -251,7 +255,7 @@ public sealed class SingBoxProcessBridge : IAsyncDisposable, IDisposable
         try
         {
             File.Copy(sourceExePath, tmp, overwrite: true);
-            File.Move(tmp, dest, overwrite: true);
+            ReplaceExecutableSafely(tmp, dest);
             return dest;
         }
         finally
@@ -298,6 +302,7 @@ public sealed class SingBoxProcessBridge : IAsyncDisposable, IDisposable
 
     public static async Task<SingBoxProcessBridge> StartAsync(string proxyUri, CancellationToken ct = default)
     {
+        SweepLeftoverBackupFiles(ManagedKernelPath);
         var port = AllocateFreePort();
         var configJson = SingBoxConfigBuilder.BuildJson(proxyUri, port);
 
@@ -411,8 +416,88 @@ public sealed class SingBoxProcessBridge : IAsyncDisposable, IDisposable
 
     public ValueTask DisposeAsync()
     {
-        Dispose();
-        return ValueTask.CompletedTask;
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return ValueTask.CompletedTask;
+        if (nativeHandle > 0)
+        {
+            var handle = nativeHandle;
+            return new ValueTask(Task.Run(() => MuseBoxNativeBridge.Stop(handle)));
+        }
+        return new ValueTask(Task.Run(() =>
+        {
+            if (process != null)
+            {
+                LiveProcesses.TryRemove(SafePid(process), out _);
+                KillProcessSafe(process);
+            }
+            DeleteFileSafe(configPath);
+        }));
+    }
+
+    /// <summary>
+    /// 在 Windows 上安全替换可能正被运行中进程占用的 sing-box.exe：先尝试直接覆盖，若被锁则终止托管子进程并将旧文件改名退位后原子迁入。
+    /// </summary>
+    private static void ReplaceExecutableSafely(string stagedPath, string destFull)
+    {
+        var destNorm = Path.GetFullPath(destFull);
+        SweepLeftoverBackupFiles(destNorm);
+        try
+        {
+            File.Move(stagedPath, destNorm, overwrite: true);
+            return;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            // 仅终止运行于同一路径 destNorm 的托管子进程释放文件锁，绝不误杀其他路径的 sing-box 实例
+            foreach (var kv in LiveProcesses.ToArray())
+            {
+                if (!IsSameExecutablePath(kv.Value, destNorm)) continue;
+                KillProcessSafe(kv.Value);
+                LiveProcesses.TryRemove(kv.Key, out _);
+            }
+            try
+            {
+                File.Move(stagedPath, destNorm, overwrite: true);
+                return;
+            }
+            catch (Exception ex2) when (ex2 is UnauthorizedAccessException or IOException)
+            {
+                // Windows 允许重命名运行中的可执行镜像，将其迁至 .old 后再迁入新文件；若第二次迁入失败立即回滚 .old
+                var backup = destNorm + $".old_{Guid.NewGuid():N}";
+                var movedToBackup = false;
+                if (File.Exists(destNorm))
+                {
+                    File.Move(destNorm, backup, overwrite: true);
+                    movedToBackup = true;
+                }
+                try
+                {
+                    File.Move(stagedPath, destNorm, overwrite: true);
+                }
+                catch
+                {
+                    if (movedToBackup && File.Exists(backup) && !File.Exists(destNorm))
+                    {
+                        try { File.Move(backup, destNorm, overwrite: true); } catch { }
+                    }
+                    throw;
+                }
+                DeleteFileSafe(backup);
+            }
+        }
+    }
+
+    private static bool IsSameExecutablePath(Process p, string destNorm)
+    {
+        try
+        {
+            var fn = p.StartInfo?.FileName;
+            if (string.IsNullOrWhiteSpace(fn)) return false;
+            return string.Equals(Path.GetFullPath(fn), destNorm, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static int AllocateFreePort()
@@ -442,8 +527,31 @@ public sealed class SingBoxProcessBridge : IAsyncDisposable, IDisposable
 
     private static void KillProcessSafe(Process p)
     {
-        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        try
+        {
+            if (!p.HasExited)
+            {
+                p.Kill(entireProcessTree: true);
+                p.WaitForExit(1500);
+            }
+        }
+        catch { }
         try { p.Dispose(); } catch { }
+    }
+
+    private static void SweepLeftoverBackupFiles(string destFull)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(destFull);
+            var name = Path.GetFileName(destFull);
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(name) || !Directory.Exists(dir)) return;
+            foreach (var stale in Directory.EnumerateFiles(dir, name + ".old_*"))
+            {
+                DeleteFileSafe(stale);
+            }
+        }
+        catch { }
     }
 
     private static void DeleteFileSafe(string path)

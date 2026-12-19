@@ -39,8 +39,8 @@ public static class MuseBoxNativeBridge
     private sealed class DllNativeEngine : IMuseBoxNativeEngine
     {
         private readonly object gate = new();
-        private bool probed;
-        private bool loaded;
+        private volatile bool probed;
+        private volatile bool loaded;
         private string? loadedPath;
         private VersionDelegate? fnVersion;
         private StartDelegate? fnStart;
@@ -72,43 +72,50 @@ public static class MuseBoxNativeBridge
             lock (gate)
             {
                 if (probed) return;
-                probed = true;
-                if (!OperatingSystem.IsWindows()) return;
+                try
+                {
+                    if (!OperatingSystem.IsWindows()) return;
 
-                var candidates = new[]
-                {
-                    Path.Combine(AppContext.BaseDirectory, "muse_box.dll"),
-                    Path.Combine(AppContext.BaseDirectory, "bin", "muse_box.dll"),
-                    Path.Combine(SingBoxProcessBridge.ManagedKernelDirectory, "muse_box.dll"),
-                };
-                foreach (var path in candidates)
-                {
-                    if (!File.Exists(path)) continue;
-                    if (!NativeLibrary.TryLoad(path, out var lib)) continue;
-                    try
+                    var candidates = new[]
                     {
-                        fnVersion = Marshal.GetDelegateForFunctionPointer<VersionDelegate>(
-                            NativeLibrary.GetExport(lib, "muse_box_version"));
-                        fnStart = Marshal.GetDelegateForFunctionPointer<StartDelegate>(
-                            NativeLibrary.GetExport(lib, "muse_box_start"));
-                        fnStop = Marshal.GetDelegateForFunctionPointer<StopDelegate>(
-                            NativeLibrary.GetExport(lib, "muse_box_stop"));
-                        fnStopAll = Marshal.GetDelegateForFunctionPointer<StopAllDelegate>(
-                            NativeLibrary.GetExport(lib, "muse_box_stop_all"));
-                        fnFree = Marshal.GetDelegateForFunctionPointer<FreeDelegate>(
-                            NativeLibrary.GetExport(lib, "muse_box_free"));
-                        loadedPath = path;
-                        loaded = true;
-                        return;
-                    }
-                    catch
+                        Path.Combine(AppContext.BaseDirectory, "muse_box.dll"),
+                        Path.Combine(AppContext.BaseDirectory, "bin", "muse_box.dll"),
+                        Path.Combine(SingBoxProcessBridge.ManagedKernelDirectory, "muse_box.dll"),
+                    };
+                    foreach (var path in candidates)
                     {
-                        fnVersion = null;
-                        fnStart = null;
-                        fnStop = null;
-                        fnStopAll = null;
-                        fnFree = null;
+                        if (!File.Exists(path)) continue;
+                        if (!NativeLibrary.TryLoad(path, out var lib)) continue;
+                        try
+                        {
+                            fnVersion = Marshal.GetDelegateForFunctionPointer<VersionDelegate>(
+                                NativeLibrary.GetExport(lib, "muse_box_version"));
+                            fnStart = Marshal.GetDelegateForFunctionPointer<StartDelegate>(
+                                NativeLibrary.GetExport(lib, "muse_box_start"));
+                            fnStop = Marshal.GetDelegateForFunctionPointer<StopDelegate>(
+                                NativeLibrary.GetExport(lib, "muse_box_stop"));
+                            fnStopAll = Marshal.GetDelegateForFunctionPointer<StopAllDelegate>(
+                                NativeLibrary.GetExport(lib, "muse_box_stop_all"));
+                            fnFree = Marshal.GetDelegateForFunctionPointer<FreeDelegate>(
+                                NativeLibrary.GetExport(lib, "muse_box_free"));
+                            loadedPath = path;
+                            loaded = true;
+                            return;
+                        }
+                        catch
+                        {
+                            fnVersion = null;
+                            fnStart = null;
+                            fnStop = null;
+                            fnStopAll = null;
+                            fnFree = null;
+                        }
                     }
+                }
+                finally
+                {
+                    // 必须在加载与符号绑定完全结束后再发布 probed=true，杜绝并发冷启动线程读到 loaded=false
+                    probed = true;
                 }
             }
         }

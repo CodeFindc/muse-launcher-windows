@@ -35,13 +35,15 @@ public partial class LocalBrowserWindow : Window
     private readonly List<LocalBrowserInfo> browsers = new();
     private readonly List<CdpTabTarget> currentTabs = new();
 
-    private BrowserApprovalMode approvalMode = BrowserApprovalMode.AutoAuthorizedTabs;
-    private int currentPort = LocalBrowserCatalog.DefaultDebugPort;
+    private BrowserApprovalMode approvalMode = BrowserApprovalMode.ConfirmWrites;
+    private int currentPort = 0;
+    private long connectedAccountId = -1;
     private string connectedBrowserVersion = "";
-    private bool agentLoopEnabled = true;
+    private bool agentLoopEnabled = false;
     private bool actionExecuting;
     private int autoStepCount;
     private BrowserActionRequest? pendingApprovalRequest;
+    private long pendingApprovalAccountId = -1;
     private AccountWebHost? observedHost;
     private CancellationTokenSource? inFlightActionCts;
     private bool closed;
@@ -71,8 +73,15 @@ public partial class LocalBrowserWindow : Window
 
         Loaded += async (_, _) =>
         {
-            await TryAutoConnectSilentAsync();
-            await SyncObserverToActiveHostAsync(enabled: agentLoopEnabled && !cdp.IsPausedByUser && cdp.IsConnected);
+            try
+            {
+                await TryAutoConnectSilentAsync();
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!closed) TvFooter.Text = "探测本地浏览器异常：" + ex.Message;
+            }
         };
 
         Closed += (_, _) =>
@@ -80,10 +89,10 @@ public partial class LocalBrowserWindow : Window
             closed = true;
             CancelInFlightAction();
             _ = SyncObserverToActiveHostAsync(enabled: false);
+            // 仅取消 CTS 而不立即同步 Dispose，避免关闭瞬间仍在退出的 async void 回调访问 lifetime.Token 抛 ObjectDisposedException
             try { lifetime.Cancel(); } catch { }
             var sessionToDispose = cdp;
             _ = Task.Run(() => { try { sessionToDispose.Dispose(); } catch { } });
-            lifetime.Dispose();
         };
     }
 
@@ -91,11 +100,57 @@ public partial class LocalBrowserWindow : Window
     {
         if (closed) return;
         var acct = bridge.GetCurrentAccount();
+        var nextId = acct?.Id ?? -1;
         TvSubtitle.Text = acct != null
             ? $"当前协同账号：{acct.Name} · 仿 Muse from Meta 插件（密码自动脱敏 · 仅操作已授权标签页）"
             : "仿 Muse from Meta 插件：通过 CDP 操作本机 Chrome / Edge / Brave（自动密码脱敏 · 授权标签隔离）";
+
+        // 严格跨号隔离：切号后立即取消原账号在途动作、清空旧审批横幅、断开并收回原账号 CDP 标签页绑定
+        if ((connectedAccountId > 0 && connectedAccountId != nextId)
+            || (pendingApprovalAccountId > 0 && pendingApprovalAccountId != nextId))
+        {
+            ResetSessionForAccountBoundary("已切换账号，为防跨号串用已自动断开原账号本地浏览器连接，请按需重新连接。");
+            return;
+        }
         _ = SyncObserverToActiveHostAsync(enabled: agentLoopEnabled && !cdp.IsPausedByUser && cdp.IsConnected);
     }
+
+    /// <summary>账号修改代理或被删除时，由主窗口通知立即断开该账号绑定的本地浏览器会话。</summary>
+    public void OnAccountInvalidated(long accountId)
+    {
+        if (closed) return;
+        if (connectedAccountId == accountId || pendingApprovalAccountId == accountId)
+        {
+            ResetSessionForAccountBoundary("当前账号配置已更新或已删除，已断开原本地浏览器会话。");
+        }
+    }
+
+    private void ResetSessionForAccountBoundary(string footerMessage)
+    {
+        CancelInFlightAction();
+        ClearApprovalPrompt();
+        agentLoopEnabled = false;
+        CbAgentLoop.IsChecked = false;
+        currentPort = 0;
+        connectedAccountId = -1;
+        connectedBrowserVersion = "";
+        currentTabs.Clear();
+        foreach (var tid in cdp.GetAuthorizedTabIds())
+            cdp.RevokeTab(tid);
+        cdp.ClearActivityLog();
+        AuditListPanel.Children.Clear();
+        TabAudit.Content = "📋 活动审计日志 (0)";
+        _ = cdp.DisconnectWebSocketAsync();
+        _ = SyncObserverToActiveHostAsync(enabled: false);
+        RenderTabsList();
+        UpdateConnectionBadge();
+        TvFooter.Text = footerMessage;
+    }
+
+    private static bool IsPortOwnedByOtherAccount(int port, long currentAcctId)
+        => LocalBrowserCatalog.TryGetManagedBrowserAccountId(port, out var ownerId)
+           && ownerId > 0
+           && ownerId != currentAcctId;
 
     /// <summary>接收来自主窗口 muse.ai WebView2 的助手动作提议（由 LocalBrowserAgentProtocol 观察器触发）。</summary>
     public void HandleMuseActionProposal(long accountId, string rawActionJson)
@@ -110,6 +165,8 @@ public partial class LocalBrowserWindow : Window
         Dispatcher.BeginInvoke(async () =>
         {
             if (closed || !agentLoopEnabled) return;
+            // 派发至 UI 线程后再次核验当前活跃账号与本地浏览器归属，防止单帧切号弹出旧账号审批横幅
+            if (bridge.GetCurrentAccount()?.Id != accountId || currentPort <= 0 || connectedAccountId != accountId) return;
 
             if (parsed.Done && string.IsNullOrEmpty(parsed.Command))
             {
@@ -143,11 +200,11 @@ public partial class LocalBrowserWindow : Window
 
             if (LocalBrowserAgentProtocol.RequiresConfirmation(parsed.Command, approvalMode))
             {
-                ShowApprovalPrompt(parsed);
+                ShowApprovalPrompt(parsed, accountId);
                 return;
             }
 
-            await ExecuteAndFeedbackToMuseAsync(parsed);
+            await ExecuteAndFeedbackToMuseAsync(parsed, accountId);
         });
     }
 
@@ -218,11 +275,12 @@ public partial class LocalBrowserWindow : Window
     {
         ApprovalModeCombo.ItemsSource = new[]
         {
-            "已授权标签全自动执行（默认）",
-            "读自动 · 点击/输入/跳转需确认",
+            "读自动 · 点击/输入/跳转/截图需确认（默认）",
             "每一步均需人工确认",
+            "已授权标签全自动执行（慎用）",
         };
         ApprovalModeCombo.SelectedIndex = 0;
+        approvalMode = BrowserApprovalMode.ConfirmWrites;
     }
 
     private void PopulateDebugCommands()
@@ -324,8 +382,11 @@ public partial class LocalBrowserWindow : Window
     {
         var ep = await LocalBrowserCatalog.AutoDiscoverEndpointAsync(ParsePortOrDefault(), lifetime.Token);
         if (ep == null || closed) return;
+        var curAcctId = bridge.GetCurrentAccount()?.Id ?? -1;
+        if (IsPortOwnedByOtherAccount(ep.Port, curAcctId)) return;
         EtPort.Text = ep.Port.ToString();
-        await ConnectEndpointAsync(ep, autoAttachFirstTab: true);
+        // 仅静默发现并列出标签页，绝不自动授权或自动开启 AI 接管监听
+        await ConnectEndpointAsync(ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false);
     }
 
     private async void OnAttachClick(object sender, RoutedEventArgs e)
@@ -334,6 +395,7 @@ public partial class LocalBrowserWindow : Window
         TvFooter.Text = "正在扫描本机浏览器 CDP 调试端口…";
         try
         {
+            var curAcctId = bridge.GetCurrentAccount()?.Id ?? -1;
             var port = ParsePortOrDefault();
             var ep = await LocalBrowserCatalog.ProbeEndpointAsync(port, lifetime.Token)
                 ?? await LocalBrowserCatalog.AutoDiscoverEndpointAsync(port, lifetime.Token);
@@ -342,9 +404,16 @@ public partial class LocalBrowserWindow : Window
                 TvFooter.Text = $"未在端口 {port} 检测到可调试浏览器。请点击「启动浏览器」一键开启，或用 --remote-debugging-port={port} 启动现有 Chrome/Edge。";
                 return;
             }
+            if (IsPortOwnedByOtherAccount(ep.Port, curAcctId))
+            {
+                TvFooter.Text = $"端口 {ep.Port} 归属其他账号的隔离本地浏览器，为防账号串号与代理绕过已拒绝连接。请更换端口后为当前账号单独启动浏览器。";
+                return;
+            }
             EtPort.Text = ep.Port.ToString();
-            await ConnectEndpointAsync(ep, autoAttachFirstTab: true);
+            // 连接已有浏览器会话时默认不自动授权任何标签，由用户显式勾选「授权」
+            await ConnectEndpointAsync(ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: false);
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             TvFooter.Text = "连接失败：" + ex.Message;
@@ -362,15 +431,42 @@ public partial class LocalBrowserWindow : Window
             TvFooter.Text = "请先选择已安装的本地浏览器或点「选 .exe」指定路径";
             return;
         }
+        var acct = bridge.GetCurrentAccount();
+        if (acct == null)
+        {
+            TvFooter.Text = "请先在主窗口选择一个账号";
+            return;
+        }
+        if (acct.ForceProxy && string.IsNullOrWhiteSpace(acct.Proxy))
+        {
+            TvFooter.Text = "当前账号已开启「强制代理」但未配置代理，已阻止启动本地浏览器直连。";
+            return;
+        }
+        var originAcctId = acct.Id;
         BtnLaunch.IsEnabled = false;
         var port = ParsePortOrDefault();
-        TvFooter.Text = $"正在启动 {info.Label}（调试端口 {port}，使用持久化独立登录目录）…";
+        TvFooter.Text = $"正在启动 {info.Label}（调试端口 {port} · 按账号隔离目录与代理）…";
         try
         {
-            var ep = await LocalBrowserCatalog.LaunchDebuggableBrowserAsync(info, port, "https://www.google.com/", lifetime.Token);
-            await ConnectEndpointAsync(ep, autoAttachFirstTab: true);
-            TvFooter.Text = $"已启动并连接 {info.Label}（端口 {ep.Port}）。你在此窗口登录的网站会话会自动持久化保存。";
+            var ep = await LocalBrowserCatalog.LaunchDebuggableBrowserAsync(
+                info,
+                port,
+                "https://www.google.com/",
+                lifetime.Token,
+                accountId: originAcctId,
+                accountProxy: acct.Proxy,
+                forceProxy: acct.ForceProxy,
+                blockWebRtc: true);
+            // 启动等待期间若用户已切换主窗口账号，绝不将原账号的浏览器绑定到新账号
+            if (closed || (bridge.GetCurrentAccount()?.Id ?? -1) != originAcctId)
+            {
+                if (!closed) TvFooter.Text = "启动期间主窗口已切换账号，未将原账号浏览器绑定到当前账号。";
+                return;
+            }
+            await ConnectEndpointAsync(ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: true);
+            TvFooter.Text = $"已启动并连接 {info.Label}（端口 {ep.Port}）。已启用账号独立 Profile 与代理/WebRTC 隔离。";
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             TvFooter.Text = "启动本地浏览器失败：" + ex.Message;
@@ -394,11 +490,24 @@ public partial class LocalBrowserWindow : Window
         TvFooter.Text = "已选择自定义浏览器：" + ofd.FileName;
     }
 
-    private async Task ConnectEndpointAsync(CdpBrowserEndpoint ep, bool autoAttachFirstTab)
+    private async Task ConnectEndpointAsync(CdpBrowserEndpoint ep, bool autoAttachFirstTab, bool autoAuthorizeFirstTab)
     {
+        var acctId = bridge.GetCurrentAccount()?.Id ?? -1;
+        if (IsPortOwnedByOtherAccount(ep.Port, acctId))
+            throw new UnauthorizedAccessException($"端口 {ep.Port} 归属其他账号的隔离本地浏览器，已拒绝连接。");
+
+        // 切换到不同调试端口前先断开旧端口的 CDP WebSocket 并清空旧标签页授权，防止跨端口残留连接
+        if (currentPort > 0 && currentPort != ep.Port)
+        {
+            foreach (var tid in cdp.GetAuthorizedTabIds())
+                cdp.RevokeTab(tid);
+            await cdp.DisconnectWebSocketAsync();
+        }
+
         currentPort = ep.Port;
-        connectedBrowserVersion = string.IsNullOrWhiteSpace(ep.BrowserVersion) ? $"Chromium:{ep.Port}" : ep.BrowserVersion;
-        await RefreshTabsAsync(autoAttachFirstTab);
+        connectedAccountId = acctId;
+        connectedBrowserVersion = string.IsNullOrWhiteSpace(ep.BrowserVersion) ? "Chromium" : ep.BrowserVersion;
+        await RefreshTabsAsync(autoAttachFirstTab, autoAuthorizeFirstTab);
         await SyncObserverToActiveHostAsync(enabled: agentLoopEnabled && !cdp.IsPausedByUser && cdp.IsConnected);
         UpdateConnectionBadge();
     }
@@ -410,10 +519,10 @@ public partial class LocalBrowserWindow : Window
             OnAttachClick(sender, e);
             return;
         }
-        await RefreshTabsAsync(autoAttachFirstTab: !cdp.IsConnected);
+        await RefreshTabsAsync(autoAttachFirstTab: false, autoAuthorizeFirstTab: false);
     }
 
-    private async Task RefreshTabsAsync(bool autoAttachFirstTab)
+    private async Task RefreshTabsAsync(bool autoAttachFirstTab, bool autoAuthorizeFirstTab = false)
     {
         try
         {
@@ -423,12 +532,15 @@ public partial class LocalBrowserWindow : Window
 
             if (autoAttachFirstTab && currentTabs.Count > 0 && !cdp.IsConnected)
             {
+                // 仅允许自动附着合法公网 http(s) 标签，绝不兜底附着 chrome:// 或 file:// 敏感页
                 var preferred = currentTabs.FirstOrDefault(t =>
-                    !string.IsNullOrEmpty(t.Url)
-                    && (t.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-                        || t.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
-                    ?? currentTabs[0];
-                await cdp.AttachToTabAsync(currentPort, preferred, connectedBrowserVersion, autoAuthorize: true, lifetime.Token);
+                    LocalBrowserAgentProtocol.ValidateNavigationUrl(t.Url) != null);
+                if (preferred != null)
+                {
+                    await cdp.AttachToTabAsync(
+                        currentPort, preferred, connectedBrowserVersion,
+                        autoAuthorize: autoAuthorizeFirstTab, lifetime.Token);
+                }
             }
 
             RenderTabsList();
@@ -437,6 +549,7 @@ public partial class LocalBrowserWindow : Window
                 ? $"已连接 {connectedBrowserVersion}（端口 {currentPort}），共 {currentTabs.Count} 个标签页，已授权 {cdp.GetAuthorizedTabIds().Count} 个。"
                 : $"已连接 {connectedBrowserVersion}，当前无打开的网页标签，可点击「+ 新建授权标签」。";
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             TvFooter.Text = "刷新标签页失败：" + ex.Message;
@@ -505,6 +618,12 @@ public partial class LocalBrowserWindow : Window
             var btnTarget = MakeSmallRowBtn(isActive ? "● 当前目标" : "设为目标", isActive);
             btnTarget.Click += async (_, _) =>
             {
+                var curAcctId = bridge.GetCurrentAccount()?.Id ?? -1;
+                if (currentPort <= 0 || curAcctId <= 0 || connectedAccountId != curAcctId)
+                {
+                    TvFooter.Text = "请先为当前账号连接或启动本地浏览器";
+                    return;
+                }
                 try
                 {
                     await cdp.AttachToTabAsync(currentPort, tab, connectedBrowserVersion, autoAuthorize: true, lifetime.Token);
@@ -522,11 +641,16 @@ public partial class LocalBrowserWindow : Window
             btnClose.ToolTip = "关闭该标签页";
             btnClose.Click += async (_, _) =>
             {
-                if (string.Equals(cdp.ActiveTabId, tab.Id, StringComparison.Ordinal))
-                    await cdp.DisconnectWebSocketAsync();
-                cdp.RevokeTab(tab.Id);
-                await LocalBrowserCatalog.CloseTabAsync(currentPort, tab.Id, lifetime.Token);
-                await RefreshTabsAsync(autoAttachFirstTab: false);
+                try
+                {
+                    if (string.Equals(cdp.ActiveTabId, tab.Id, StringComparison.Ordinal))
+                        await cdp.DisconnectWebSocketAsync();
+                    cdp.RevokeTab(tab.Id);
+                    await LocalBrowserCatalog.CloseTabAsync(currentPort, tab.Id, lifetime.Token);
+                    await RefreshTabsAsync(autoAttachFirstTab: false);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { if (!closed) TvFooter.Text = "关闭标签失败：" + ex.Message; }
             };
             btns.Children.Add(btnClose);
             dock.Children.Add(btns);
@@ -566,9 +690,10 @@ public partial class LocalBrowserWindow : Window
 
     private async void OnNewTabClick(object sender, RoutedEventArgs e)
     {
-        if (currentPort <= 0)
+        var curAcctId = bridge.GetCurrentAccount()?.Id ?? -1;
+        if (currentPort <= 0 || curAcctId <= 0 || connectedAccountId != curAcctId)
         {
-            TvFooter.Text = "请先连接或启动本地浏览器";
+            TvFooter.Text = "请先为当前账号连接或启动本地浏览器";
             return;
         }
         try
@@ -585,25 +710,38 @@ public partial class LocalBrowserWindow : Window
     private async void OnSendContextClick(object sender, RoutedEventArgs e)
     {
         if (!EnsureReadyForMuse()) return;
+        var originAcct = bridge.GetCurrentAccount();
+        var targetHost = bridge.GetActiveWebHost();
+        if (originAcct == null || targetHost == null || targetHost.IsDisposed) return;
+
         BtnSendContext.IsEnabled = false;
         TvFooter.Text = "正在抓取当前授权标签页脱敏上下文…";
         try
         {
             var obs = await cdp.ObservePageAsync(lifetime.Token);
+            if (closed || bridge.GetCurrentAccount()?.Id != originAcct.Id || !ReferenceEquals(bridge.GetActiveWebHost(), targetHost) || targetHost.IsDisposed)
+            {
+                if (!closed) TvFooter.Text = "账号已切换，已取消发送页面上下文";
+                return;
+            }
             var msg = LocalBrowserAgentProtocol.BuildContextShareMessage(obs, connectedBrowserVersion, EtTaskGoal.Text.Trim());
-            var host = bridge.GetActiveWebHost()!;
-            var res = await host.SendMuseChatMessageAsync(msg, autoSubmit: false);
+            var res = await targetHost.SendMuseChatMessageAsync(msg, autoSubmit: false);
             TvFooter.Text = res == "inserted" || res == "sent"
                 ? "已将当前页面脱敏上下文填入 Muse 输入框（密码字段已自动剔除）"
                 : ("填入 Muse 输入框失败：" + res);
         }
-        catch (Exception ex) { TvFooter.Text = "抓取页面上下文失败：" + ex.Message; }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { if (!closed) TvFooter.Text = "抓取页面上下文失败：" + ex.Message; }
         finally { if (!closed) BtnSendContext.IsEnabled = true; }
     }
 
     private async void OnSendScreenshotClick(object sender, RoutedEventArgs e)
     {
         if (!EnsureReadyForMuse()) return;
+        var originAcct = bridge.GetCurrentAccount();
+        var targetHost = bridge.GetActiveWebHost();
+        if (originAcct == null || targetHost == null || targetHost.IsDisposed) return;
+
         BtnSendShot.IsEnabled = false;
         TvFooter.Text = "正在截取本地浏览器画面并发送至 Muse…";
         try
@@ -621,15 +759,20 @@ public partial class LocalBrowserWindow : Window
             await File.WriteAllBytesAsync(pngPath, shotRes.ScreenshotPng, lifetime.Token);
             PruneOldScreenshots(dir, keepMax: 30);
 
-            var host = bridge.GetActiveWebHost()!;
-            var feed = await host.FeedFilesAsync(new[] { pngPath });
+            if (closed || bridge.GetCurrentAccount()?.Id != originAcct.Id || !ReferenceEquals(bridge.GetActiveWebHost(), targetHost) || targetHost.IsDisposed)
+            {
+                if (!closed) TvFooter.Text = "账号已切换，已取消将截图发送到其他账号";
+                return;
+            }
+            var feed = await targetHost.FeedFilesAsync(new[] { pngPath });
             TvFooter.Text = feed.Mode == SharedFeedMode.DirectInjected
                 ? $"已将本地浏览器截图（{shotRes.ScreenshotPng.Length / 1024} KB）直接注入 Muse 聊天框"
                 : feed.Mode == SharedFeedMode.ArmedChooserIntercept
                     ? "截图已就绪，点击 Muse 输入框「+」附件即可填入"
                     : ("截图注入失败：" + (feed.ErrorMessage ?? ""));
         }
-        catch (Exception ex) { TvFooter.Text = "截图发送失败：" + ex.Message; }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { if (!closed) TvFooter.Text = "截图发送失败：" + ex.Message; }
         finally { if (!closed) BtnSendShot.IsEnabled = true; }
     }
 
@@ -647,12 +790,17 @@ public partial class LocalBrowserWindow : Window
             SelectTab(1);
             TvFooter.Text = "已预览当前标签页脱敏抓取结果（密码/银行卡字段已替换为 [REDACTED_PASSWORD]）";
         }
-        catch (Exception ex) { TvFooter.Text = "预览失败：" + ex.Message; }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { if (!closed) TvFooter.Text = "预览失败：" + ex.Message; }
     }
 
     private async void OnDelegateTaskClick(object sender, RoutedEventArgs e)
     {
         if (!EnsureReadyForMuse()) return;
+        var originAcct = bridge.GetCurrentAccount();
+        var targetHost = bridge.GetActiveWebHost();
+        if (originAcct == null || targetHost == null || targetHost.IsDisposed) return;
+
         var goal = EtTaskGoal.Text.Trim();
         if (string.IsNullOrEmpty(goal))
         {
@@ -672,19 +820,25 @@ public partial class LocalBrowserWindow : Window
             UpdateConnectionBadge();
 
             var obs = await cdp.ObservePageAsync(lifetime.Token);
+            if (closed || bridge.GetCurrentAccount()?.Id != originAcct.Id || !ReferenceEquals(bridge.GetActiveWebHost(), targetHost) || targetHost.IsDisposed)
+            {
+                if (!closed) TvFooter.Text = "账号已切换，已取消委派任务";
+                return;
+            }
             var prompt = LocalBrowserAgentProtocol.BuildTaskBootstrapPrompt(
                 goal, obs, connectedBrowserVersion, MaxAutoStepsPerTask);
 
-            var host = bridge.GetActiveWebHost()!;
-            await host.SetLocalBrowserObserverEnabledAsync(true);
-            var sendStatus = await host.SendMuseChatMessageAsync(prompt, autoSubmit: true);
+            // 通过 SyncObserverToActiveHostAsync 统一登记 observedHost，并显式重置当前会话基线（防旧对话步数卡死新对话）
+            await SyncObserverToActiveHostAsync(enabled: true, resetBaseline: true);
+            var sendStatus = await targetHost.SendMuseChatMessageAsync(prompt, autoSubmit: true);
             TvFooter.Text = sendStatus == "sent"
                 ? "已委派任务给 Muse！Muse 输出下一步指令后将自动操作已授权标签页（按 Esc 随时紧急接管）。"
                 : ("委派任务失败：" + sendStatus);
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            TvFooter.Text = "委派任务失败：" + ex.Message;
+            if (!closed) TvFooter.Text = "委派任务失败：" + ex.Message;
         }
         finally
         {
@@ -692,9 +846,10 @@ public partial class LocalBrowserWindow : Window
         }
     }
 
-    private void ShowApprovalPrompt(BrowserActionRequest req)
+    private void ShowApprovalPrompt(BrowserActionRequest req, long accountId)
     {
         pendingApprovalRequest = req;
+        pendingApprovalAccountId = accountId;
         TvPendingTitle.Text = $"待批准 AI 动作：{req.Command}";
         TvPendingDetail.Text = LocalBrowserAgentProtocol.DescribeAction(req)
             + (string.IsNullOrWhiteSpace(req.Reason) ? "" : $"（理由：{req.Reason}）");
@@ -705,24 +860,28 @@ public partial class LocalBrowserWindow : Window
     private void ClearApprovalPrompt()
     {
         pendingApprovalRequest = null;
+        pendingApprovalAccountId = -1;
         ApprovalBanner.Visibility = Visibility.Collapsed;
     }
 
     private async void OnApprovePendingClick(object sender, RoutedEventArgs e)
     {
         var req = pendingApprovalRequest;
+        var acctId = pendingApprovalAccountId;
         ClearApprovalPrompt();
         if (req == null) return;
-        await ExecuteAndFeedbackToMuseAsync(req);
+        await ExecuteAndFeedbackToMuseAsync(req, acctId);
     }
 
     private async void OnRejectPendingClick(object sender, RoutedEventArgs e)
     {
         var req = pendingApprovalRequest;
+        var acctId = pendingApprovalAccountId;
         ClearApprovalPrompt();
         if (req == null) return;
+        var cur = bridge.GetCurrentAccount();
         var host = bridge.GetActiveWebHost();
-        if (host != null)
+        if (host != null && cur != null && cur.Id == acctId && host.AccountId == acctId)
         {
             var denied = new BrowserActionResult(false, req.Command, "用户拒绝了本次操作", "{}", Error: "User rejected this action");
             var fb = LocalBrowserAgentProtocol.BuildObservationFeedbackMessage(denied, autoStepCount, MaxAutoStepsPerTask);
@@ -731,9 +890,20 @@ public partial class LocalBrowserWindow : Window
         TvFooter.Text = $"已拒绝 AI 动作：{req.Command}";
     }
 
-    private async Task ExecuteAndFeedbackToMuseAsync(BrowserActionRequest req)
+    private async Task ExecuteAndFeedbackToMuseAsync(BrowserActionRequest req, long originAccountId)
     {
         if (actionExecuting || closed) return;
+        // 在真正执行 CDP 动作前先强验账号归属与连接绑定，严防切号后点旧审批横幅或未绑定端口跨号操作
+        var preAcct = bridge.GetCurrentAccount();
+        var preHost = bridge.GetActiveWebHost();
+        if (preAcct == null || preAcct.Id != originAccountId
+            || currentPort <= 0
+            || connectedAccountId != originAccountId
+            || preHost == null || preHost.AccountId != originAccountId)
+        {
+            TvFooter.Text = "检测到账号已切换或未绑定当前账号本地浏览器，已拒绝执行指令。";
+            return;
+        }
         actionExecuting = true;
         using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         var prev = Interlocked.Exchange(ref inFlightActionCts, stepCts);
@@ -746,11 +916,14 @@ public partial class LocalBrowserWindow : Window
 
             var result = await cdp.ExecuteCommandAsync(req.Command, req.Args, bypassPauseCheck: false, stepCts.Token);
             EtDebugOutput.Text = PrettyJson(result.PayloadJson);
-            if (req.Command is "browser.open" or "browser.close")
+            if (req.Command is "browser.open" or "browser.close" or "browser.switch_tab" or "browser.click")
                 await RefreshTabsAsync(autoAttachFirstTab: false);
 
+            // 强验当前活跃账号与发起该动作的账号完全一致，严防切号期间把账号 A 的截图/观测发进账号 B 对话框
+            var curAcct = bridge.GetCurrentAccount();
             var host = bridge.GetActiveWebHost();
-            if (host != null && !cdp.IsPausedByUser && agentLoopEnabled && !stepCts.IsCancellationRequested)
+            if (host != null && curAcct != null && curAcct.Id == originAccountId && host.AccountId == originAccountId
+                && !cdp.IsPausedByUser && agentLoopEnabled && !stepCts.IsCancellationRequested)
             {
                 if (result.ScreenshotPng is { Length: > 0 })
                 {
@@ -763,6 +936,11 @@ public partial class LocalBrowserWindow : Window
                 }
                 var feedback = LocalBrowserAgentProtocol.BuildObservationFeedbackMessage(result, autoStepCount, MaxAutoStepsPerTask);
                 await host.SendMuseChatMessageAsync(feedback, autoSubmit: true);
+            }
+            else if (curAcct == null || curAcct.Id != originAccountId)
+            {
+                TvFooter.Text = "检测到账号已切换，已取消将旧账号浏览器截图/观测回传至新账号。";
+                return;
             }
             TvFooter.Text = result.Ok
                 ? $"已完成 #{autoStepCount}：{result.Summary}"
@@ -790,9 +968,9 @@ public partial class LocalBrowserWindow : Window
     {
         approvalMode = ApprovalModeCombo.SelectedIndex switch
         {
-            1 => BrowserApprovalMode.ConfirmWrites,
-            2 => BrowserApprovalMode.ConfirmAll,
-            _ => BrowserApprovalMode.AutoAuthorizedTabs,
+            1 => BrowserApprovalMode.ConfirmAll,
+            2 => BrowserApprovalMode.AutoAuthorizedTabs,
+            _ => BrowserApprovalMode.ConfirmWrites,
         };
         UpdateConnectionBadge();
     }
@@ -803,7 +981,7 @@ public partial class LocalBrowserWindow : Window
         _ = SyncObserverToActiveHostAsync(enabled: agentLoopEnabled && !cdp.IsPausedByUser && cdp.IsConnected);
     }
 
-    private async Task SyncObserverToActiveHostAsync(bool enabled)
+    private async Task SyncObserverToActiveHostAsync(bool enabled, bool resetBaseline = false)
     {
         var host = bridge.GetActiveWebHost();
         if (observedHost != null && !ReferenceEquals(observedHost, host) && !observedHost.IsDisposed)
@@ -812,7 +990,7 @@ public partial class LocalBrowserWindow : Window
         }
         observedHost = enabled ? host : null;
         if (host != null && !host.IsDisposed)
-            await host.SetLocalBrowserObserverEnabledAsync(enabled);
+            await host.SetLocalBrowserObserverEnabledAsync(enabled, cooldownMs: 0, resetBaseline: resetBaseline);
     }
 
     private static void PruneOldScreenshots(string dir, int keepMax)
@@ -832,9 +1010,11 @@ public partial class LocalBrowserWindow : Window
 
     private bool EnsureReadyForMuse()
     {
-        if (!cdp.IsConnected || !cdp.IsTabAuthorized(cdp.ActiveTabId))
+        var curAcct = bridge.GetCurrentAccount();
+        if (currentPort <= 0 || curAcct == null || connectedAccountId != curAcct.Id
+            || !cdp.IsConnected || !cdp.IsTabAuthorized(cdp.ActiveTabId))
         {
-            TvFooter.Text = "请先连接本地浏览器并勾选授权至少一个标签页";
+            TvFooter.Text = "请先为当前账号连接本地浏览器并勾选授权至少一个标签页";
             return false;
         }
         var host = bridge.GetActiveWebHost();
@@ -863,6 +1043,7 @@ public partial class LocalBrowserWindow : Window
             "browser.scroll" => "{\n  \"direction\": \"down\",\n  \"pixels\": 600\n}",
             "browser.wait" => "{\n  \"delay_ms\": 500,\n  \"timeout_ms\": 5000\n}",
             "browser.history" => "{\n  \"delta\": -1\n}",
+            "browser.switch_tab" => "{\n  \"tab_id\": \"\"\n}",
             "browser.hover" or "browser.focus" => "{\n  \"ref\": \"@e1\"\n}",
             _ => "{}",
         };
@@ -881,7 +1062,7 @@ public partial class LocalBrowserWindow : Window
                 + (string.IsNullOrEmpty(res.Error) ? "" : $"error={res.Error}\n")
                 + "\n" + PrettyJson(res.PayloadJson);
             TvFooter.Text = res.Ok ? $"单步执行成功：{res.Summary}" : $"单步执行失败：{res.Error}";
-            if (cmd is "browser.open" or "browser.close")
+            if (cmd is "browser.open" or "browser.close" or "browser.switch_tab")
                 await RefreshTabsAsync(autoAttachFirstTab: false);
         }
         catch (Exception ex)

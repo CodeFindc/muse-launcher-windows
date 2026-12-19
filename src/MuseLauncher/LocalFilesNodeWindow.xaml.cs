@@ -79,16 +79,36 @@ public partial class LocalFilesNodeWindow : Window
     public Task<LocalFileApprovalDecision> EnqueueApprovalAsync(LocalFileApprovalRequest req, CancellationToken ct)
     {
         var tcs = new TaskCompletionSource<LocalFileApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
-        ct.Register(() => tcs.TrySetResult(LocalFileApprovalDecision.Deny));
+        var item = new PendingApprovalItem(req, tcs);
+        CancellationTokenRegistration reg = default;
+        if (ct.CanBeCanceled)
+        {
+            reg = ct.Register(() =>
+            {
+                if (tcs.TrySetResult(LocalFileApprovalDecision.Deny))
+                {
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (closed) return;
+                        if (ReferenceEquals(activeApproval, item))
+                        {
+                            activeApproval = null;
+                            ShowNextApprovalIfIdle();
+                        }
+                    });
+                }
+            });
+            _ = tcs.Task.ContinueWith(_ => reg.Dispose(), TaskScheduler.Default);
+        }
 
         Dispatcher.BeginInvoke(() =>
         {
-            if (closed)
+            if (closed || tcs.Task.IsCompleted)
             {
                 tcs.TrySetResult(LocalFileApprovalDecision.Deny);
                 return;
             }
-            approvalQueue.Enqueue(new PendingApprovalItem(req, tcs));
+            approvalQueue.Enqueue(item);
             ShowNextApprovalIfIdle();
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             Activate();
@@ -309,16 +329,23 @@ public partial class LocalFilesNodeWindow : Window
     private void OnConfigChanged(object sender, RoutedEventArgs e)
     {
         if (loadingConfig) return;
-        var cfg = bridge.GetConfig();
+        var prev = bridge.GetConfig();
+        var cfg = prev.Clone();
         cfg.ScopeMode = ScopeModeCombo.SelectedIndex == 1
             ? LocalFilesScopeMode.AllowlistOnly
             : LocalFilesScopeMode.UserHomeWithDenylist;
-        cfg.ApprovalMode = ApprovalModeCombo.SelectedIndex switch
+        var nextApproval = ApprovalModeCombo.SelectedIndex switch
         {
             1 => LocalFilesApprovalMode.AutoAll,
             2 => LocalFilesApprovalMode.ConfirmAll,
             _ => LocalFilesApprovalMode.ConfirmWrites,
         };
+        if (nextApproval != prev.ApprovalMode && nextApproval != LocalFilesApprovalMode.AutoAll)
+        {
+            nodeClient.RevokeTaskGrant();
+            BtnRevokeTaskGrant.Visibility = Visibility.Collapsed;
+        }
+        cfg.ApprovalMode = nextApproval;
         cfg.AutoConnect = CbAutoConnect.IsChecked == true;
         cfg.ConfirmPermanentDeleteEvenInAuto = CbConfirmDelete.IsChecked == true;
         bridge.SaveConfig(cfg);
@@ -329,7 +356,7 @@ public partial class LocalFilesNodeWindow : Window
     {
         var dir = PickFolder("选择允许 Muse AI 访问的本地文件夹");
         if (string.IsNullOrEmpty(dir)) return;
-        var cfg = bridge.GetConfig();
+        var cfg = bridge.GetConfig().Clone();
         if (!cfg.AllowedFolders.Any(x => string.Equals(x, dir, StringComparison.OrdinalIgnoreCase)))
         {
             cfg.AllowedFolders.Add(dir);
@@ -342,7 +369,7 @@ public partial class LocalFilesNodeWindow : Window
     {
         var dir = PickFolder("选择禁止 Muse AI 访问的屏蔽文件夹");
         if (string.IsNullOrEmpty(dir)) return;
-        var cfg = bridge.GetConfig();
+        var cfg = bridge.GetConfig().Clone();
         if (!cfg.BlockedFolders.Any(x => string.Equals(x, dir, StringComparison.OrdinalIgnoreCase)))
         {
             cfg.BlockedFolders.Add(dir);
@@ -359,15 +386,16 @@ public partial class LocalFilesNodeWindow : Window
 
     private void RenderFolderLists()
     {
-        var cfg = bridge.GetConfig();
+        var cfg = bridge.GetConfig().Clone();
         RenderFolderPanel(AllowedListPanel, cfg.AllowedFolders,
             emptyHint: cfg.ScopeMode == LocalFilesScopeMode.AllowlistOnly
                 ? "当前为严格白名单模式，请至少添加一个授权目录。"
                 : "默认已覆盖用户目录 ~；可在此额外添加其他盘符的工作目录。",
             onRemove: path =>
             {
-                cfg.AllowedFolders.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
-                bridge.SaveConfig(cfg);
+                var next = bridge.GetConfig().Clone();
+                next.AllowedFolders.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
+                bridge.SaveConfig(next);
                 RenderFolderLists();
             });
 
@@ -375,8 +403,9 @@ public partial class LocalFilesNodeWindow : Window
             emptyHint: "尚未添加额外屏蔽目录（系统目录/凭证/.ssh/浏览器数据已内置强制拦截）。",
             onRemove: path =>
             {
-                cfg.BlockedFolders.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
-                bridge.SaveConfig(cfg);
+                var next = bridge.GetConfig().Clone();
+                next.BlockedFolders.RemoveAll(x => string.Equals(x, path, StringComparison.OrdinalIgnoreCase));
+                bridge.SaveConfig(next);
                 RenderFolderLists();
             });
     }
@@ -483,7 +512,7 @@ public partial class LocalFilesNodeWindow : Window
         {
             var raw = string.IsNullOrWhiteSpace(EtTestArgs.Text) ? "{}" : EtTestArgs.Text.Trim();
             var args = JsonNode.Parse(raw) as JsonObject ?? new JsonObject();
-            var res = await nodeClient.Engine.ExecuteAsync(cmd, args, vmBridge: null);
+            var res = await Task.Run(() => nodeClient.Engine.ExecuteAsync(cmd, args, vmBridge: null));
             var outObj = MuseNodeProtocol.BuildInvokeResultPayload("local-test", "test-" + Guid.NewGuid().ToString("N")[..8], cmd, res);
             EtTestOutput.Text = outObj.ToJsonString(new JsonSerializerOptions
             {

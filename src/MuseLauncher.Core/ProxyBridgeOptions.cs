@@ -13,6 +13,8 @@ internal sealed class ProxyBridgeOptions
     public int HeaderLimit { get; init; } = 16 * 1024;
     public int MaxConnections { get; init; } = 64;
     public X509Certificate2Collection? TrustedRoots { get; init; }
+    /// <summary>默认为 true（强制要求随机本地代理认证）。仅允许供受管外部浏览器进程显式关闭本地认证。</summary>
+    public bool RequireLocalAuth { get; init; } = true;
 
     public void Validate()
     {

@@ -301,10 +301,10 @@ internal sealed class NoiseVmFileTransferBridge : IVmFileTransferBridge
         var safeName = JarvisFsClient.SanitizeFilename(string.IsNullOrWhiteSpace(originalName) ? "file" : originalName);
         var targetPath = $"uploads/{Guid.NewGuid():N}/{safeName}";
 
-        var r = await noise.UploadMultipartOnOpenAsync("/fs/upload", targetPath, localFilePath, overwrite: false, optimisticForSend: false, null, ct).ConfigureAwait(false);
+        var r = await noise.UploadMultipartOnOpenAsync("/fs/upload", targetPath, localFilePath, overwrite: false, optimisticForSend: false, null, ct, allowReconnect: false).ConfigureAwait(false);
         if (!r.Ok)
         {
-            r = await noise.UploadViaFsWriteOnOpenAsync(targetPath, localFilePath, overwrite: false, null, ct).ConfigureAwait(false);
+            r = await noise.UploadViaFsWriteOnOpenAsync(targetPath, localFilePath, overwrite: false, null, ct, allowReconnect: false).ConfigureAwait(false);
         }
         if (!r.Ok)
             return (false, null, 0, r.Error ?? $"HTTP {r.Status}");
@@ -336,7 +336,7 @@ internal sealed class NoiseVmFileTransferBridge : IVmFileTransferBridge
             : new List<(string, string)> { ("Authorization", "Bearer " + bearerJwt) };
 
         var statBody = Encoding.UTF8.GetBytes(new JsonObject { ["path"] = vmPath }.ToJsonString());
-        var statResp = await noise.RequestOnOpenWithHeadersAsync("POST", "/fs/stat", "application/json", statBody, authHeaders, ct).ConfigureAwait(false);
+        var statResp = await noise.RequestOnOpenWithHeadersAsync("POST", "/fs/stat", "application/json", statBody, authHeaders, ct, allowReconnect: false).ConfigureAwait(false);
         if (statResp.Status == 404)
             return (false, null, "not_found", "No file at that path on the VM.");
         if (!statResp.Ok)
@@ -374,11 +374,21 @@ internal sealed class NoiseVmFileTransferBridge : IVmFileTransferBridge
             if (!string.IsNullOrWhiteSpace(bearerJwt))
                 headers.Add(("Authorization", "Bearer " + bearerJwt));
 
-            var resp = await noise.RequestOnOpenWithHeadersAsync("GET", rawPath, null, Array.Empty<byte>(), headers, ct).ConfigureAwait(false);
+            var resp = await noise.RequestOnOpenWithHeadersAsync("GET", rawPath, null, Array.Empty<byte>(), headers, ct, allowReconnect: false).ConfigureAwait(false);
             if (!resp.Ok && resp.Status != 206)
                 return (false, null, "temporarily_unavailable", resp.Error ?? $"VM download failed (HTTP {resp.Status})");
             if (resp.Body == null || resp.Body.Length == 0)
                 return (false, null, "temporarily_unavailable", "VM returned empty chunk.");
+
+            // 若服务端忽略 Range 头返回完整 HTTP 200，严禁错位追加写坏文件
+            if (resp.Status == 200)
+            {
+                if (resp.Body.Length != size)
+                    return (false, null, "temporarily_unavailable", $"VM ignored Range and returned mismatched size ({resp.Body.Length} vs {size}).");
+                Buffer.BlockCopy(resp.Body, 0, buf, 0, (int)size);
+                offset = size;
+                break;
+            }
 
             var toCopy = (int)Math.Min(resp.Body.Length, size - offset);
             Buffer.BlockCopy(resp.Body, 0, buf, (int)offset, toCopy);
@@ -408,7 +418,7 @@ public sealed record MuseNodeEndpointConfig(
 public sealed class MuseFilesNodeClient : IAsyncDisposable
 {
     private const int KeepaliveIntervalMs = 25_000;
-    private const int MaxInvocationsInFlight = 64;
+    private const int MaxInvocationsInFlight = 16;
     private const int RememberedInvokeIds = 256;
     private const int MaxAuditEntries = 500;
     private static readonly TimeSpan TaskGrantDuration = TimeSpan.FromMinutes(5);
@@ -416,15 +426,79 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
     private readonly Func<LocalFilesNodeConfig> configProvider;
     private readonly LocalFilesCommandEngine engine;
     private readonly object stateLock = new();
+    private readonly SemaphoreSlim lifecycleGate = new(1, 1);
     private readonly HashSet<string> seenInvokeIds = new(StringComparer.Ordinal);
     private readonly Queue<string> seenInvokeOrder = new();
     private readonly List<LocalFileAuditEntry> auditLog = new();
 
-    private CancellationTokenSource? runCts;
-    private Task? supervisorTask;
+    /// <summary>
+    /// 每会话引用计数跟踪器：锁内先校验未停止再原子递增计数，确保 StopCoreAsync 绝不在任一监控协程或在途
+    /// HandleInvokeAsync 退出前提前 Dispose CancellationTokenSource。
+    /// </summary>
+    private sealed class SessionTracker
+    {
+        private readonly object gate = new();
+        private readonly CancellationTokenSource cts = new();
+        private readonly TaskCompletionSource<bool> drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int activeWorkers = 1; // 初始 1 归属 SupervisorLoopAsync
+        private bool stopping;
+
+        public CancellationToken Token => cts.Token;
+
+        public bool TryAcquireWorker()
+        {
+            lock (gate)
+            {
+                if (stopping) return false;
+                activeWorkers++;
+                return true;
+            }
+        }
+
+        public void ReleaseWorker()
+        {
+            var disposeNow = false;
+            lock (gate)
+            {
+                activeWorkers--;
+                if (activeWorkers <= 0)
+                {
+                    drained.TrySetResult(true);
+                    if (stopping) disposeNow = true;
+                }
+            }
+            if (disposeNow)
+            {
+                try { cts.Dispose(); } catch { }
+            }
+        }
+
+        public Task BeginStopAsync()
+        {
+            var disposeNow = false;
+            lock (gate)
+            {
+                stopping = true;
+                if (activeWorkers <= 0)
+                {
+                    drained.TrySetResult(true);
+                    disposeNow = true;
+                }
+            }
+            try { cts.Cancel(); } catch { }
+            if (disposeNow)
+            {
+                try { cts.Dispose(); } catch { }
+            }
+            return drained.Task;
+        }
+    }
+
+    private SessionTracker? activeSession;
     private NativeNoiseClient? activeNoise;
     private long subscribeStreamId;
     private int inFlightCount;
+    private long sessionGeneration;
     private DateTimeOffset taskGrantUntilUtc = DateTimeOffset.MinValue;
     private MuseNodeEndpointConfig? currentEndpoint;
 
@@ -467,30 +541,53 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         get { lock (stateLock) return DateTimeOffset.UtcNow < taskGrantUntilUtc; }
     }
 
-    public async Task StartAsync(MuseNodeEndpointConfig endpoint)
+    public async Task StartAsync(
+        MuseNodeEndpointConfig endpoint,
+        Func<CancellationToken, Task<MuseNodeEndpointConfig?>>? endpointRefresher = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
-        if (string.IsNullOrWhiteSpace(endpoint.VmId) || string.IsNullOrWhiteSpace(endpoint.Jwt))
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            SetState(MuseNodeConnectionState.Failed, "当前账号尚未捕获到 Muse VM 凭据（请在主窗口打开对话页等待就绪）");
-            return;
+            await StopCoreAsync().ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(endpoint.VmId) || string.IsNullOrWhiteSpace(endpoint.Jwt))
+            {
+                SetState(MuseNodeConnectionState.Failed, "当前账号尚未捕获到 Muse VM 凭据（请在主窗口打开对话页等待就绪）");
+                return;
+            }
+            RevokeTaskGrant();
+            currentEndpoint = endpoint;
+            var myGen = Interlocked.Increment(ref sessionGeneration);
+            var tracker = new SessionTracker();
+            activeSession = tracker;
+            SetState(MuseNodeConnectionState.Connecting, $"正在连接 Muse VM ({endpoint.VmId[..Math.Min(8, endpoint.VmId.Length)]}…)");
+            _ = Task.Run(() => SupervisorLoopAsync(endpoint, endpointRefresher, myGen, tracker), CancellationToken.None);
         }
-
-        await StopAsync().ConfigureAwait(false);
-        currentEndpoint = endpoint;
-        var cts = new CancellationTokenSource();
-        runCts = cts;
-        SetState(MuseNodeConnectionState.Connecting, $"正在连接 Muse VM ({endpoint.VmId[..Math.Min(8, endpoint.VmId.Length)]}…)");
-        supervisorTask = Task.Run(() => SupervisorLoopAsync(endpoint, cts.Token), CancellationToken.None);
+        finally
+        {
+            lifecycleGate.Release();
+        }
     }
 
     public async Task StopAsync()
     {
-        var cts = Interlocked.Exchange(ref runCts, null);
-        if (cts != null)
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            try { cts.Cancel(); } catch { }
+            await StopCoreAsync().ConfigureAwait(false);
         }
+        finally
+        {
+            lifecycleGate.Release();
+        }
+    }
+
+    private async Task StopCoreAsync()
+    {
+        Interlocked.Increment(ref sessionGeneration);
+        RevokeTaskGrant();
+        var tracker = Interlocked.Exchange(ref activeSession, null);
+        var drainedTask = tracker != null ? tracker.BeginStopAsync() : Task.CompletedTask;
         var n = Interlocked.Exchange(ref activeNoise, null);
         var sid = Interlocked.Exchange(ref subscribeStreamId, 0);
         if (n != null)
@@ -498,53 +595,87 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             try { if (sid > 0) await n.UnsubscribeStreamAsync(sid, CancellationToken.None).ConfigureAwait(false); } catch { }
             try { await n.CloseAsync().ConfigureAwait(false); } catch { }
         }
-        var task = Interlocked.Exchange(ref supervisorTask, null);
-        if (task != null)
+        if (tracker != null)
         {
-            try { await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); } catch { }
+            try { await drainedTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+            catch { }
         }
-        cts?.Dispose();
+        currentEndpoint = null;
         RegisteredCommandCount = 0;
         SetState(MuseNodeConnectionState.Stopped, "已停止本地文件节点");
     }
 
-    private async Task SupervisorLoopAsync(MuseNodeEndpointConfig ep, CancellationToken ct)
+    private async Task SupervisorLoopAsync(
+        MuseNodeEndpointConfig initialEp,
+        Func<CancellationToken, Task<MuseNodeEndpointConfig?>>? endpointRefresher,
+        long myGen,
+        SessionTracker tracker)
     {
-        var backoffSeconds = 2;
-        while (!ct.IsCancellationRequested)
+        var ct = tracker.Token;
+        try
         {
-            try
+            var ep = initialEp;
+            var backoffSeconds = 2;
+            var attempt = 0;
+            while (!ct.IsCancellationRequested && Volatile.Read(ref sessionGeneration) == myGen)
             {
-                var outcome = await RunSingleSessionAsync(ep, ct).ConfigureAwait(false);
-                if (outcome == SessionEndReason.Unpaired)
+                try
                 {
-                    SetState(MuseNodeConnectionState.Unpaired, "服务端已移除此节点配对，需重新手动连接");
+                    if (attempt > 0 && endpointRefresher != null)
+                    {
+                        var refreshed = await endpointRefresher(ct).ConfigureAwait(false);
+                        if (ct.IsCancellationRequested || Volatile.Read(ref sessionGeneration) != myGen) return;
+                        if (refreshed == null || string.IsNullOrWhiteSpace(refreshed.VmId) || string.IsNullOrWhiteSpace(refreshed.Jwt))
+                        {
+                            SetState(MuseNodeConnectionState.Stopped, "账号凭据或代理策略已变化，已停止本地文件节点自动重连");
+                            return;
+                        }
+                        ep = refreshed;
+                        currentEndpoint = refreshed;
+                    }
+                    attempt++;
+
+                    var (outcome, detail) = await RunSingleSessionAsync(ep, myGen, tracker).ConfigureAwait(false);
+                    if (outcome == SessionEndReason.Unpaired)
+                    {
+                        if (Volatile.Read(ref sessionGeneration) == myGen)
+                            SetState(MuseNodeConnectionState.Unpaired, "服务端已移除此节点配对，需重新手动连接");
+                        return;
+                    }
+                    if (ct.IsCancellationRequested || Volatile.Read(ref sessionGeneration) != myGen) return;
+                    backoffSeconds = outcome == SessionEndReason.WasRegistered ? 2 : Math.Min(30, backoffSeconds * 2);
+                    var reasonText = string.IsNullOrWhiteSpace(detail) ? "连接已断开" : detail;
+                    SetState(MuseNodeConnectionState.Reconnecting, $"{reasonText}，{backoffSeconds}s 后自动重连…");
+                }
+                catch (OperationCanceledException)
+                {
                     return;
                 }
-                if (ct.IsCancellationRequested) return;
-                backoffSeconds = outcome == SessionEndReason.WasRegistered ? 2 : Math.Min(30, backoffSeconds * 2);
-                SetState(MuseNodeConnectionState.Reconnecting, $"连接已断开，{backoffSeconds}s 后自动重连…");
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                if (ct.IsCancellationRequested) return;
-                backoffSeconds = Math.Min(30, backoffSeconds * 2);
-                SetState(MuseNodeConnectionState.Reconnecting, $"连接异常（{ex.Message}），{backoffSeconds}s 后重试…");
-            }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested || Volatile.Read(ref sessionGeneration) != myGen) return;
+                    backoffSeconds = Math.Min(30, backoffSeconds * 2);
+                    SetState(MuseNodeConnectionState.Reconnecting, $"连接异常（{ex.Message}），{backoffSeconds}s 后重试…");
+                }
 
-            try { await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
+                try { await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+        finally
+        {
+            tracker.ReleaseWorker();
         }
     }
 
     private enum SessionEndReason { Disconnected, WasRegistered, Unpaired }
 
-    private async Task<SessionEndReason> RunSingleSessionAsync(MuseNodeEndpointConfig ep, CancellationToken ct)
+    private async Task<(SessionEndReason Reason, string? Detail)> RunSingleSessionAsync(MuseNodeEndpointConfig ep, long myGen, SessionTracker tracker)
     {
+        var ct = tracker.Token;
+        if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
+            return (SessionEndReason.Disconnected, null);
+
         SetState(MuseNodeConnectionState.Connecting, "正在建立 Noise XX 加密隧道…");
         await using var noise = new NativeNoiseClient(
             ep.EdgeBaseUrl, ep.VmId, ep.Jwt, ep.NotaryToken, ep.UserAgent, ep.RawProxy, ep.AcceptLanguage,
@@ -552,6 +683,8 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             appId: NativeNoiseClient.OfficialNodeAppId,
             appVersion: NativeNoiseClient.OfficialNodeAppVersion);
 
+        if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
+            return (SessionEndReason.Disconnected, null);
         activeNoise = noise;
         var streamClosedTcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var unpairedFlag = 0;
@@ -561,6 +694,8 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         try
         {
             await noise.ConnectAsync(ct).ConfigureAwait(false);
+            if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
+                return (SessionEndReason.Disconnected, null);
 
             // 1. POST /chat/subscribe 开启长连接事件流
             var (subRes, sid) = await noise.SubscribeStreamAsync(
@@ -568,6 +703,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                 Encoding.UTF8.GetBytes("{}"),
                 chunk =>
                 {
+                    if (Volatile.Read(ref sessionGeneration) != myGen) return;
                     var events = lineBuffer.Append(chunk);
                     foreach (var evt in events)
                     {
@@ -584,9 +720,13 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                             return;
                         }
                         var invoke = MuseNodeProtocol.TryParseClientInvoke(evt);
-                        if (invoke != null)
+                        if (invoke != null && tracker.TryAcquireWorker())
                         {
-                            _ = Task.Run(() => HandleInvokeAsync(noise, vmBridge, ep, invoke, ct), CancellationToken.None);
+                            _ = Task.Run(async () =>
+                            {
+                                try { await HandleInvokeAsync(noise, vmBridge, ep, invoke, myGen, ct).ConfigureAwait(false); }
+                                finally { tracker.ReleaseWorker(); }
+                            }, CancellationToken.None);
                         }
                     }
                 },
@@ -596,8 +736,10 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
 
             if (!subRes.Ok)
             {
-                SetState(MuseNodeConnectionState.Failed, $"订阅 /chat/subscribe 失败: {subRes.Error ?? ("HTTP " + subRes.Status)}");
-                return SessionEndReason.Disconnected;
+                var err = $"订阅 /chat/subscribe 失败: {subRes.Error ?? ("HTTP " + subRes.Status)}";
+                if (Volatile.Read(ref sessionGeneration) == myGen)
+                    SetState(MuseNodeConnectionState.Failed, err);
+                return (SessionEndReason.Disconnected, err);
             }
             subscribeStreamId = sid;
 
@@ -614,31 +756,48 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                 MuseNodeProtocol.PathRegisterCapabilities,
                 "application/json",
                 Encoding.UTF8.GetBytes(regPayload.ToJsonString()),
-                ct).ConfigureAwait(false);
+                ct,
+                allowReconnect: false).ConfigureAwait(false);
 
             if (!regResp.Ok)
             {
-                SetState(MuseNodeConnectionState.Failed, $"注册本地文件节点失败: {regResp.Error ?? ("HTTP " + regResp.Status)}");
-                return SessionEndReason.Disconnected;
+                var err = $"注册本地文件节点失败: {regResp.Error ?? ("HTTP " + regResp.Status)}";
+                if (Volatile.Read(ref sessionGeneration) == myGen)
+                    SetState(MuseNodeConnectionState.Failed, err);
+                return (SessionEndReason.Disconnected, err);
             }
+
+            if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
+                return (SessionEndReason.Disconnected, null);
 
             RegisteredCommandCount = LocalFilesCommandEngine.AllCommandNames.Count;
             SetState(MuseNodeConnectionState.Registered,
                 $"已注册原生文件节点（{RegisteredCommandCount} 项 files.* 工具在线 · 代理: {noise.ProxyMode}）");
 
-            // 3. 心跳循环 + 等待流关闭
-            while (!ct.IsCancellationRequested && !streamClosedTcs.Task.IsCompleted)
+            // 3. 心跳循环 + 等待流关闭（严格 allowReconnect=false，防止绕过 /chat/subscribe 僵尸连接）
+            string? disconnectDetail = null;
+            while (!ct.IsCancellationRequested && Volatile.Read(ref sessionGeneration) == myGen && !streamClosedTcs.Task.IsCompleted)
             {
                 var delayTask = Task.Delay(KeepaliveIntervalMs, ct);
                 var done = await Task.WhenAny(streamClosedTcs.Task, delayTask).ConfigureAwait(false);
-                if (done == streamClosedTcs.Task) break;
+                if (done == streamClosedTcs.Task)
+                {
+                    disconnectDetail = await streamClosedTcs.Task.ConfigureAwait(false);
+                    break;
+                }
 
                 var pingBody = Encoding.UTF8.GetBytes("{\"presence\":\"active\"}");
-                var pingResp = await noise.RequestOnOpenAsync("POST", MuseNodeProtocol.PathPing, "application/json", pingBody, ct).ConfigureAwait(false);
-                if (!pingResp.Ok) break;
+                var pingResp = await noise.RequestOnOpenAsync("POST", MuseNodeProtocol.PathPing, "application/json", pingBody, ct, allowReconnect: false).ConfigureAwait(false);
+                if (!pingResp.Ok)
+                {
+                    disconnectDetail = $"心跳失败 ({pingResp.Error ?? ("HTTP " + pingResp.Status)})";
+                    break;
+                }
             }
 
-            return Volatile.Read(ref unpairedFlag) != 0 ? SessionEndReason.Unpaired : SessionEndReason.WasRegistered;
+            if (Volatile.Read(ref unpairedFlag) != 0)
+                return (SessionEndReason.Unpaired, "unpaired");
+            return (SessionEndReason.WasRegistered, disconnectDetail);
         }
         finally
         {
@@ -652,8 +811,10 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         IVmFileTransferBridge vmBridge,
         MuseNodeEndpointConfig ep,
         MuseNodeInvokeEnvelope invoke,
+        long myGen,
         CancellationToken ct)
     {
+        if (Volatile.Read(ref sessionGeneration) != myGen) return;
         if (!TryClaimInvokeId(invoke.InvokeId)) return;
         if (Interlocked.Increment(ref inFlightCount) > MaxInvocationsInFlight)
         {
@@ -668,7 +829,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         var targetPath = ExtractTargetForAudit(invoke.Args);
         try
         {
-            var cfg = configProvider();
+            var cfg = configProvider().Clone();
             var needApproval = LocalFilesPolicy.RequiresApproval(invoke.Command, cfg, IsTaskGrantActive);
             if (needApproval)
             {
@@ -698,7 +859,12 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                         decision = LocalFileApprovalDecision.Deny;
                     }
 
-                    if (decision == LocalFileApprovalDecision.Deny)
+                    // 审批返回后复验 sessionGeneration，防止切号/断连后旧审批弹窗放行
+                    if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
+                    {
+                        result = LocalFileCommandResult.Fail("cancelled", "Session changed before approval completed.");
+                    }
+                    else if (decision == LocalFileApprovalDecision.Deny)
                     {
                         result = LocalFileCommandResult.Fail("permission_denied", "The user declined this local file operation.");
                     }
@@ -737,7 +903,8 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             sw.ElapsedMilliseconds);
         RecordAudit(entry);
 
-        await DeliverInvokeResultAsync(noise, ep.ClientId, invoke, result, ct).ConfigureAwait(false);
+        if (Volatile.Read(ref sessionGeneration) == myGen)
+            await DeliverInvokeResultAsync(noise, ep.ClientId, invoke, result, ct).ConfigureAwait(false);
     }
 
     private static async Task DeliverInvokeResultAsync(
@@ -755,7 +922,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             if (ct.IsCancellationRequested || !noise.IsConnected) return;
             try
             {
-                var resp = await noise.RequestOnOpenAsync("POST", MuseNodeProtocol.PathInvokeResult, "application/json", bytes, ct).ConfigureAwait(false);
+                var resp = await noise.RequestOnOpenAsync("POST", MuseNodeProtocol.PathInvokeResult, "application/json", bytes, ct, allowReconnect: false).ConfigureAwait(false);
                 if (resp.Ok) return;
             }
             catch { }

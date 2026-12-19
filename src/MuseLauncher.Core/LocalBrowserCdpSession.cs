@@ -16,18 +16,21 @@ namespace MuseLauncher.Core;
 public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 {
     private const int MaxActivityLogEntries = 500;
+    private const int MaxCdpMessageBytes = 16 * 1024 * 1024;
 
     private readonly object stateLock = new();
     private readonly HashSet<string> authorizedTabIds = new(StringComparer.Ordinal);
     private readonly List<BrowserActivityLogEntry> activityLog = new();
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> pendingCdp = new();
     private readonly SemaphoreSlim sendGate = new(1, 1);
+    private readonly SemaphoreSlim attachGate = new(1, 1);
 
     private ClientWebSocket? ws;
     private CancellationTokenSource? receiveCts;
     private int nextCommandId = 1;
     private volatile bool pausedByUser;
-    private bool disposed;
+    private int disposed;
+    private bool IsDisposed => Volatile.Read(ref disposed) != 0;
 
     public int DebugPort { get; private set; }
     public string BrowserLabel { get; private set; } = "";
@@ -75,7 +78,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         lock (stateLock) activityLog.Clear();
     }
 
-    /// <summary>附着到本机指定端口与标签页的 CDP WebSocket（严格直连 127.0.0.1）。</summary>
+    /// <summary>附着到本机指定端口与标签页的 CDP WebSocket（严格直连 127.0.0.1，串行化防并发互杀，并校验标签页 URL 协议与公网地址）。</summary>
     public async Task AttachToTabAsync(
         int debugPort,
         CdpTabTarget tab,
@@ -83,40 +86,78 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         bool autoAuthorize = true,
         CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentNullException.ThrowIfNull(tab);
         if (!Uri.TryCreate(tab.WebSocketDebuggerUrl, UriKind.Absolute, out var wsUri)
             || (wsUri.Host != "127.0.0.1" && !string.Equals(wsUri.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("仅允许连接本机回环 CDP 调试端点 (127.0.0.1)");
 
-        await DisconnectWebSocketAsync().ConfigureAwait(false);
-
-        var socket = new ClientWebSocket();
-        socket.Options.Proxy = null;
-        socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-        await socket.ConnectAsync(wsUri, ct).ConfigureAwait(false);
-
-        var cts = new CancellationTokenSource();
-        lock (stateLock)
+        // 禁止附着到 file://、chrome://、edge://、127.0.0.1 等受限或内网标签页（新建标签过渡中的 about:blank 除外）
+        if (!string.IsNullOrWhiteSpace(tab.Url)
+            && !string.Equals(tab.Url.Trim(), "about:blank", StringComparison.OrdinalIgnoreCase)
+            && await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(tab.Url, ct).ConfigureAwait(false) == null)
         {
-            ws = socket;
-            receiveCts = cts;
-            DebugPort = debugPort;
-            BrowserLabel = browserLabel ?? "";
-            ActiveTabId = tab.Id;
-            ActiveTabUrl = tab.Url ?? "";
-            ActiveTabTitle = tab.Title ?? "";
-            if (autoAuthorize) authorizedTabIds.Add(tab.Id);
+            throw new UnauthorizedAccessException("目标标签页位于受限协议或内网/本机地址，已阻止附着与读取");
         }
 
-        _ = Task.Run(() => ReceiveLoopAsync(socket, cts.Token), cts.Token);
+        await attachGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            await DisconnectWebSocketCoreAsync().ConfigureAwait(false);
 
-        // 开启基本域以便导航与脚本求值稳定工作
-        try { await SendCdpAsync("Page.enable", null, ct).ConfigureAwait(false); } catch { }
-        try { await SendCdpAsync("Runtime.enable", null, ct).ConfigureAwait(false); } catch { }
+            var socket = new ClientWebSocket();
+            socket.Options.Proxy = null;
+            socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+            try
+            {
+                await socket.ConnectAsync(wsUri, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+
+            var cts = new CancellationTokenSource();
+            lock (stateLock)
+            {
+                ws = socket;
+                receiveCts = cts;
+                DebugPort = debugPort;
+                BrowserLabel = browserLabel ?? "";
+                ActiveTabId = tab.Id;
+                ActiveTabUrl = tab.Url ?? "";
+                ActiveTabTitle = LocalBrowserAgentProtocol.SanitizeUntrustedSingleLine(tab.Title, 160);
+                if (autoAuthorize) authorizedTabIds.Add(tab.Id);
+            }
+
+            _ = Task.Run(() => ReceiveLoopAsync(socket, cts), CancellationToken.None);
+
+            // 开启基本域以便导航与脚本求值稳定工作
+            try { await SendCdpAsync("Page.enable", null, ct).ConfigureAwait(false); } catch { }
+            try { await SendCdpAsync("Runtime.enable", null, ct).ConfigureAwait(false); } catch { }
+        }
+        finally
+        {
+            attachGate.Release();
+        }
     }
 
     public async Task DisconnectWebSocketAsync()
+    {
+        await attachGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await DisconnectWebSocketCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            attachGate.Release();
+        }
+    }
+
+    private async Task DisconnectWebSocketCoreAsync()
     {
         ClientWebSocket? oldWs;
         CancellationTokenSource? oldCts;
@@ -126,6 +167,9 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             oldCts = receiveCts;
             ws = null;
             receiveCts = null;
+            ActiveTabId = "";
+            ActiveTabUrl = "";
+            ActiveTabTitle = "";
         }
         try { oldCts?.Cancel(); } catch { }
         FailAllPending(new OperationCanceledException("CDP 连接已关闭"));
@@ -142,7 +186,6 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             catch { }
             try { oldWs.Dispose(); } catch { }
         }
-        oldCts?.Dispose();
     }
 
     /// <summary>执行任意一条 Muse browser.* 标准动作，并自动记录脱敏审计日志。</summary>
@@ -171,11 +214,11 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         {
             if (cmd == "browser.status")
             {
+                // 严禁向 LLM 暴露本机 debug_port，杜绝配合导航发起回环 CDP SSRF
                 var statusObj = new
                 {
                     connected = IsConnected,
                     browser = BrowserLabel,
-                    debug_port = DebugPort,
                     session_id = ActiveTabId,
                     tab_id = ActiveTabId,
                     url = ActiveTabUrl,
@@ -186,7 +229,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                     authorized_tab_count = GetAuthorizedTabIds().Count,
                 };
                 var json = JsonSerializer.Serialize(statusObj);
-                var okRes = new BrowserActionResult(true, cmd, $"{(pausedByUser ? "用户接管中" : "AI 已就绪")} · {ActiveTabTitle}", json);
+                var okRes = new BrowserActionResult(true, cmd, pausedByUser ? "用户接管中" : "AI 已就绪", json);
                 LogActivity(cmd, ActiveTabUrl, true, okRes.Summary);
                 return okRes;
             }
@@ -197,7 +240,13 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                     ? await LocalBrowserCatalog.ListPageTabsAsync(DebugPort, ct).ConfigureAwait(false)
                     : Array.Empty<CdpTabTarget>();
                 var authOnly = all.Where(t => IsTabAuthorized(t.Id))
-                    .Select(t => new { id = t.Id, title = t.Title, url = t.Url, active = t.Id == ActiveTabId })
+                    .Select(t => new
+                    {
+                        id = t.Id,
+                        title = LocalBrowserAgentProtocol.SanitizeUntrustedSingleLine(t.Title, 160),
+                        url = t.Url,
+                        active = t.Id == ActiveTabId,
+                    })
                     .ToArray();
                 var json = JsonSerializer.Serialize(new { tabs = authOnly });
                 var okRes = new BrowserActionResult(true, cmd, $"已授权 {authOnly.Length} 个标签页", json);
@@ -205,10 +254,37 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 return okRes;
             }
 
+            if (cmd == "browser.switch_tab")
+            {
+                if (DebugPort <= 0) throw new InvalidOperationException("尚未连接本地浏览器");
+                var targetId = GetStr(args, "tab_id").Trim();
+                if (string.IsNullOrEmpty(targetId))
+                    throw new ArgumentException("browser.switch_tab 需要 tab_id 参数");
+                if (!IsTabAuthorized(targetId))
+                    throw new UnauthorizedAccessException("目标标签页未获得用户授权，已阻止切换");
+                var all = await LocalBrowserCatalog.ListPageTabsAsync(DebugPort, ct).ConfigureAwait(false);
+                var target = all.FirstOrDefault(t => string.Equals(t.Id, targetId, StringComparison.Ordinal))
+                    ?? throw new InvalidOperationException("目标标签页不存在或已关闭");
+                if (await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(target.Url, ct).ConfigureAwait(false) == null)
+                    throw new UnauthorizedAccessException("目标标签页当前位于受限/非公网地址，已阻止访问");
+                await LocalBrowserCatalog.ActivateTabAsync(DebugPort, target.Id, ct).ConfigureAwait(false);
+                await AttachToTabAsync(DebugPort, target, BrowserLabel, autoAuthorize: false, ct).ConfigureAwait(false);
+                var obs = await ObservePageAsync(ct).ConfigureAwait(false);
+                var okRes = new BrowserActionResult(true, cmd, "已切换到已授权标签页", obs);
+                LogActivity(cmd, target.Url, true, $"switched to {target.Id}");
+                return okRes;
+            }
+
+            // 强制连接态 + 至少一个已授权标签页校验：在零标签页授权时绝不允许 browser.open 绕过授权强开新标签
+            if (!IsConnected)
+                throw new InvalidOperationException("尚未连接本地浏览器标签页");
+            if (!IsTabAuthorized(ActiveTabId))
+                throw new UnauthorizedAccessException("当前标签页未获得用户授权，已阻止 AI 访问");
+
             if (cmd == "browser.open")
             {
-                var url = LocalBrowserAgentProtocol.ValidateNavigationUrl(GetStr(args, "url"))
-                    ?? throw new ArgumentException("browser.open 需要有效的 http:// 或 https:// 绝对网址");
+                var url = await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(GetStr(args, "url"), ct).ConfigureAwait(false)
+                    ?? throw new ArgumentException("browser.open 仅允许公网 http:// 或 https:// 绝对网址（已拦截本机/内网/敏感协议）");
                 if (DebugPort <= 0) throw new InvalidOperationException("尚未连接本地浏览器");
                 var created = await LocalBrowserCatalog.CreateTabAsync(DebugPort, url, ct).ConfigureAwait(false)
                     ?? throw new InvalidOperationException("创建新标签页失败");
@@ -221,16 +297,17 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 return okRes;
             }
 
-            if (!IsConnected)
-                throw new InvalidOperationException("尚未连接本地浏览器标签页");
-            if (!IsTabAuthorized(ActiveTabId))
-                throw new UnauthorizedAccessException("当前标签页未获得用户授权，已阻止 AI 访问");
-
             if (cmd == "browser.close")
             {
                 var closingId = ActiveTabId;
                 var closingUrl = ActiveTabUrl;
                 await DisconnectWebSocketAsync().ConfigureAwait(false);
+                lock (stateLock)
+                {
+                    ActiveTabId = "";
+                    ActiveTabUrl = "";
+                    ActiveTabTitle = "";
+                }
                 var closed = DebugPort > 0 && await LocalBrowserCatalog.CloseTabAsync(DebugPort, closingId, ct).ConfigureAwait(false);
                 RevokeTab(closingId);
                 var json = JsonSerializer.Serialize(new { closed, tab_id = closingId });
@@ -241,6 +318,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
             if (cmd == "browser.screenshot")
             {
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var shot = await SendCdpAsync("Page.captureScreenshot", new { format = "png", fromSurface = true }, ct).ConfigureAwait(false);
                 var b64 = shot.TryGetProperty("data", out var dEl) && dEl.ValueKind == JsonValueKind.String ? (dEl.GetString() ?? "") : "";
                 var png = string.IsNullOrEmpty(b64) ? Array.Empty<byte>() : Convert.FromBase64String(b64);
@@ -253,7 +331,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.info")
             {
                 var info = await ReadPageInfoAsync(ct).ConfigureAwait(false);
-                var okRes = new BrowserActionResult(true, cmd, $"页面元信息：{ActiveTabTitle}", info);
+                var okRes = new BrowserActionResult(true, cmd, "已读取当前页面元信息", info);
                 LogActivity(cmd, ActiveTabUrl, true, "info");
                 return okRes;
             }
@@ -261,15 +339,15 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.observe")
             {
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
-                var okRes = new BrowserActionResult(true, cmd, $"已观测页面：{ActiveTabTitle}", obs);
+                var okRes = new BrowserActionResult(true, cmd, "已观测当前授权页面", obs);
                 LogActivity(cmd, ActiveTabUrl, true, "observe");
                 return okRes;
             }
 
             if (cmd == "browser.navigate")
             {
-                var url = LocalBrowserAgentProtocol.ValidateNavigationUrl(GetStr(args, "url"))
-                    ?? throw new ArgumentException("browser.navigate 仅允许有效的 http:// 或 https:// 绝对网址");
+                var url = await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(GetStr(args, "url"), ct).ConfigureAwait(false)
+                    ?? throw new ArgumentException("browser.navigate 仅允许公网 http:// 或 https:// 绝对网址（已拦截本机/内网/敏感协议）");
                 await SendCdpAsync("Page.navigate", new { url }, ct).ConfigureAwait(false);
                 await WaitForDocumentReadyAsync(ct).ConfigureAwait(false);
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
@@ -280,6 +358,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
             if (cmd == "browser.reload")
             {
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 await SendCdpAsync("Page.reload", new { ignoreCache = false }, ct).ConfigureAwait(false);
                 await WaitForDocumentReadyAsync(ct).ConfigureAwait(false);
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
@@ -297,9 +376,17 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 var targetIdx = curIdx + delta;
                 if (entries.ValueKind != JsonValueKind.Array || targetIdx < 0 || targetIdx >= entries.GetArrayLength())
                     throw new InvalidOperationException($"无法按 delta={delta} 切换历史记录");
-                var entryId = entries[targetIdx].GetProperty("id").GetInt32();
+                var targetEntry = entries[targetIdx];
+                var targetUrl = targetEntry.TryGetProperty("url", out var uEl) && uEl.ValueKind == JsonValueKind.String
+                    ? (uEl.GetString() ?? "") : "";
+                // 后退/前进前强制校验历史目标 URL，杜绝借 history 绕过跳转到 file://、chrome:// 或 127.0.0.1
+                if (await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(targetUrl, ct).ConfigureAwait(false) == null)
+                    throw new UnauthorizedAccessException("历史目标页面属于受限或内网地址，已阻止通过 browser.history 访问");
+
+                var entryId = targetEntry.GetProperty("id").GetInt32();
                 await SendCdpAsync("Page.navigateToHistoryEntry", new { entryId }, ct).ConfigureAwait(false);
                 await WaitForDocumentReadyAsync(ct).ConfigureAwait(false);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
                 var okRes = new BrowserActionResult(true, cmd, delta < 0 ? "已后退一页" : "已前进一页", obs);
                 LogActivity(cmd, ActiveTabUrl, true, $"history delta={delta}");
@@ -308,6 +395,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
             if (cmd == "browser.read")
             {
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var refId = RequireRef(args);
                 var mode = GetStr(args, "read");
                 if (string.IsNullOrEmpty(mode)) mode = "text";
@@ -321,6 +409,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.focus")
             {
                 var refId = RequireRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var focusJson = await EvaluateJsonAsync(BuildFocusRefJs(refId), ct).ConfigureAwait(false);
                 var okRes = new BrowserActionResult(true, cmd, $"已聚焦 {refId}", focusJson);
                 LogActivity(cmd, refId, true, "focused");
@@ -330,6 +419,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.hover")
             {
                 var refId = RequireRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var (x, y) = await LocateElementCenterAsync(refId, ct).ConfigureAwait(false);
                 await SendCdpAsync("Input.dispatchMouseEvent", new { type = "mouseMoved", x, y }, ct).ConfigureAwait(false);
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
@@ -341,9 +431,21 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.click")
             {
                 var refId = RequireRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var button = GetStr(args, "button").ToLowerInvariant();
                 if (button is not ("left" or "middle" or "right")) button = "left";
                 var isDouble = GetBool(args, "double", false);
+                HashSet<string>? tabsBeforeClick = null;
+                if (DebugPort > 0)
+                {
+                    try
+                    {
+                        var before = await LocalBrowserCatalog.ListPageTabsAsync(DebugPort, ct).ConfigureAwait(false);
+                        tabsBeforeClick = new HashSet<string>(before.Select(t => t.Id), StringComparer.Ordinal);
+                    }
+                    catch { }
+                }
+
                 var (x, y) = await LocateElementCenterAsync(refId, ct).ConfigureAwait(false);
 
                 await SendCdpAsync("Input.dispatchMouseEvent", new { type = "mouseMoved", x, y }, ct).ConfigureAwait(false);
@@ -355,6 +457,22 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                     await SendCdpAsync("Input.dispatchMouseEvent", new { type = "mouseReleased", x, y, button, clickCount = 2 }, ct).ConfigureAwait(false);
                 }
                 await Task.Delay(350, ct).ConfigureAwait(false);
+
+                // 跟踪 target="_blank" 弹窗：若本次点击打开了合法公网新标签，自动授权并切换跟踪
+                if (DebugPort > 0 && tabsBeforeClick != null)
+                {
+                    try
+                    {
+                        var after = await LocalBrowserCatalog.ListPageTabsAsync(DebugPort, ct).ConfigureAwait(false);
+                        var popup = after.FirstOrDefault(t => !tabsBeforeClick.Contains(t.Id));
+                        if (popup != null && await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(popup.Url, ct).ConfigureAwait(false) != null)
+                        {
+                            await AttachToTabAsync(DebugPort, popup, BrowserLabel, autoAuthorize: true, ct).ConfigureAwait(false);
+                        }
+                    }
+                    catch { }
+                }
+
                 await WaitForDocumentReadyAsync(ct, timeoutMs: 4000).ConfigureAwait(false);
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
                 var okRes = new BrowserActionResult(true, cmd, $"已{(isDouble ? "双击" : "点击")} {refId}", obs);
@@ -365,6 +483,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.fill")
             {
                 var refId = RequireRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var text = GetStr(args, "text");
                 var append = GetBool(args, "append", false);
                 var submit = GetBool(args, "submit", false);
@@ -389,6 +508,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.select")
             {
                 var refId = RequireRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var val = GetStr(args, "value");
                 var resJson = await EvaluateJsonAsync(BuildSelectRefJs(refId, val), ct).ConfigureAwait(false);
                 using (var d = JsonDocument.Parse(resJson))
@@ -405,6 +525,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.check")
             {
                 var refId = RequireRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var checkedVal = GetBool(args, "checked", true);
                 var resJson = await EvaluateJsonAsync(BuildCheckRefJs(refId, checkedVal), ct).ConfigureAwait(false);
                 using (var d = JsonDocument.Parse(resJson))
@@ -421,10 +542,11 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.press")
             {
                 var refId = OptionalRef(args);
-                if (!string.IsNullOrEmpty(refId))
-                    await EvaluateJsonAsync(BuildFocusRefJs(refId), ct).ConfigureAwait(false);
                 var keys = GetStr(args, "keys");
                 if (string.IsNullOrWhiteSpace(keys)) throw new ArgumentException("browser.press 需要 keys 参数");
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(refId))
+                    await EvaluateJsonAsync(BuildFocusRefJs(refId), ct).ConfigureAwait(false);
                 foreach (var chord in keys.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 {
                     await DispatchKeyChordAsync(chord.Trim(), ct).ConfigureAwait(false);
@@ -440,6 +562,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.scroll")
             {
                 var refId = OptionalRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var dir = GetStr(args, "direction").ToLowerInvariant();
                 if (string.IsNullOrEmpty(dir)) dir = "down";
                 var pixels = Math.Clamp(GetInt(args, "pixels", 600), 50, 8000);
@@ -459,10 +582,16 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 var waitText = GetStr(args, "text");
                 var absentText = GetStr(args, "absent");
                 var refId = OptionalRef(args);
+                await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var state = GetStr(args, "state").ToLowerInvariant();
                 var expectedVal = GetStr(args, "value");
 
-                if (delayMs > 0) await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                if (delayMs > 0)
+                {
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                    // 延迟结束后复验真实 URL，防页面在等待期通过 JS / meta refresh 跳往内网或受限协议
+                    await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
+                }
                 if (!string.IsNullOrEmpty(waitText) || !string.IsNullOrEmpty(absentText) || !string.IsNullOrEmpty(refId))
                 {
                     var deadline = Environment.TickCount64 + timeoutMs;
@@ -470,6 +599,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                     while (Environment.TickCount64 < deadline)
                     {
                         ct.ThrowIfCancellationRequested();
+                        await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                         var checkJson = await EvaluateJsonAsync(
                             BuildWaitCheckJs(waitText, absentText, refId, state, expectedVal), ct).ConfigureAwait(false);
                         if (checkJson == "true")
@@ -497,9 +627,29 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         }
     }
 
+    /// <summary>
+    /// 落地页安全复验（P0 302 重定向与非公网协议防线）：
+    /// 每次读取、观测、截图或交互前强验当前文档真实 location.href，
+    /// 命中 127.0.0.1 / 内网 / 169.254 / file:// / chrome:// 时立刻导航回 about:blank 并阻断数据外泄。
+    /// </summary>
+    private async Task EnsureCurrentPageUrlSafeAsync(CancellationToken ct)
+    {
+        var rawHref = await EvaluateJsonAsync("location.href || ''", ct).ConfigureAwait(false);
+        var href = (rawHref ?? "").Trim();
+        if (await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(href, ct).ConfigureAwait(false) == null)
+        {
+            try { await SendCdpAsync("Page.navigate", new { url = "about:blank" }, ct).ConfigureAwait(false); } catch { }
+            ActiveTabUrl = "about:blank";
+            ActiveTabTitle = "";
+            throw new UnauthorizedAccessException("当前页面已跳转至受限协议或内网/本机地址，已阻止读取与操作");
+        }
+        ActiveTabUrl = href;
+    }
+
     /// <summary>抓取当前页面的脱敏文本 + @e1..@e120 交互元素表（密码字段一律替换为 [REDACTED_PASSWORD]）。</summary>
     public async Task<string> ObservePageAsync(CancellationToken ct = default)
     {
+        await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
         var json = await EvaluateJsonAsync(ObserveDomScript, ct).ConfigureAwait(false);
         UpdateActiveMetaFromJson(json);
         return json;
@@ -507,6 +657,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
     public async Task<string> ReadPageInfoAsync(CancellationToken ct = default)
     {
+        await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
         var json = await EvaluateJsonAsync(PageInfoScript, ct).ConfigureAwait(false);
         UpdateActiveMetaFromJson(json);
         return json;
@@ -521,7 +672,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (root.TryGetProperty("url", out var uEl) && uEl.ValueKind == JsonValueKind.String)
                 ActiveTabUrl = uEl.GetString() ?? ActiveTabUrl;
             if (root.TryGetProperty("title", out var tEl) && tEl.ValueKind == JsonValueKind.String)
-                ActiveTabTitle = tEl.GetString() ?? ActiveTabTitle;
+                ActiveTabTitle = LocalBrowserAgentProtocol.SanitizeUntrustedSingleLine(tEl.GetString(), 160);
         }
         catch { }
     }
@@ -671,9 +822,11 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 sendGate.Release();
             }
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
-            using var reg = timeoutCts.Token.Register(() => tcs.TrySetCanceled(timeoutCts.Token));
+            // 明确区分 15s 内部 CDP 超时（抛 TimeoutException 以便记审计日志并回传错误给 Muse）与外部用户取消
+            using var internalTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var regTimeout = internalTimeoutCts.Token.Register(() =>
+                tcs.TrySetException(new TimeoutException($"CDP 命令 {method} 响应超时 (15s)")));
+            using var regCaller = ct.Register(() => tcs.TrySetCanceled(ct));
             return await tcs.Task.ConfigureAwait(false);
         }
         finally
@@ -682,27 +835,41 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task ReceiveLoopAsync(ClientWebSocket socket, CancellationToken ct)
+    private async Task ReceiveLoopAsync(ClientWebSocket socket, CancellationTokenSource cts)
     {
+        var ct = cts.Token;
         var buffer = new byte[64 * 1024];
         try
         {
             while (!ct.IsCancellationRequested && socket.State == WebSocketState.Open)
             {
                 using var ms = new MemoryStream();
+                var oversized = false;
                 WebSocketReceiveResult res;
                 do
                 {
                     res = await socket.ReceiveAsync(buffer, ct).ConfigureAwait(false);
                     if (res.MessageType == WebSocketMessageType.Close)
                     {
-                        FailAllPending(new IOException("本地浏览器关闭了 CDP 连接"));
+                        if (IsCurrentSocket(socket))
+                            FailAllPending(new IOException("本地浏览器关闭了 CDP 连接"));
                         return;
                     }
-                    if (res.Count > 0) ms.Write(buffer, 0, res.Count);
+                    if (res.Count > 0 && !oversized)
+                    {
+                        if (ms.Length + res.Count > MaxCdpMessageBytes)
+                        {
+                            oversized = true;
+                            ms.SetLength(0);
+                        }
+                        else
+                        {
+                            ms.Write(buffer, 0, res.Count);
+                        }
+                    }
                 } while (!res.EndOfMessage);
 
-                if (res.MessageType != WebSocketMessageType.Text || ms.Length == 0) continue;
+                if (oversized || res.MessageType != WebSocketMessageType.Text || ms.Length == 0) continue;
                 try
                 {
                     using var doc = JsonDocument.Parse(ms.ToArray());
@@ -732,8 +899,18 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            FailAllPending(ex);
+            if (IsCurrentSocket(socket))
+                FailAllPending(ex);
         }
+        finally
+        {
+            try { cts.Dispose(); } catch { }
+        }
+    }
+
+    private bool IsCurrentSocket(ClientWebSocket socket)
+    {
+        lock (stateLock) return ReferenceEquals(ws, socket);
     }
 
     private void FailAllPending(Exception ex)
@@ -799,18 +976,14 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         try { DisconnectWebSocketAsync().GetAwaiter().GetResult(); } catch { }
-        sendGate.Dispose();
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (disposed) return;
-        disposed = true;
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         await DisconnectWebSocketAsync().ConfigureAwait(false);
-        sendGate.Dispose();
     }
 
     // ------------------- CDP 页面观测与脱敏脚本（零密码泄露） ------------------- //
@@ -829,6 +1002,10 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
     internal const string ObserveDomScript = """
 (function(){
+  // 先清除上一轮残留的 data-muse-ref，避免动态页产生重复 @eN 导致误操作隐藏旧元素
+  var stale=document.querySelectorAll('[data-muse-ref]');
+  for(var s=0;s<stale.length;s++)stale[s].removeAttribute('data-muse-ref');
+
   function isSensitive(el){
     if(!el)return false;
     var t=(el.type||'').toLowerCase();
@@ -841,11 +1018,23 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
   }
   function isVisible(el){
     if(!el||!el.getBoundingClientRect)return false;
+    if(el.hasAttribute&&el.hasAttribute('hidden'))return false;
+    if(el.getAttribute&&el.getAttribute('aria-hidden')==='true')return false;
     var r=el.getBoundingClientRect();
     if(r.width<2||r.height<2)return false;
     var st=window.getComputedStyle(el);
     if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.05)return false;
     return true;
+  }
+  function isHiddenSubtree(el){
+    if(!el||el.nodeType!==1)return false;
+    var tag=(el.tagName||'').toUpperCase();
+    if(tag==='SCRIPT'||tag==='STYLE'||tag==='NOSCRIPT'||tag==='TEMPLATE'||tag==='SVG'||tag==='IFRAME')return true;
+    if(el.hasAttribute('hidden')||el.getAttribute('aria-hidden')==='true')return true;
+    if(isSensitive(el))return true;
+    var st=window.getComputedStyle(el);
+    if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.05)return true;
+    return false;
   }
   var selector='a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="switch"],[role="tab"],[role="menuitem"],[contenteditable="true"]';
   var nodes=document.querySelectorAll(selector);
@@ -878,20 +1067,34 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     if(el.disabled)item.disabled=true;
     elements.push(item);
   }
-  var rawText='';
+  // 在真实挂载 DOM 上遍历可见文本（绝不使用游离 cloneNode.innerText，杜绝 display:none 隐藏提示注入泄露）
+  var textChunks=[];
+  var textLen=0;
   try{
-    var clone=document.body?document.body.cloneNode(true):null;
-    if(clone){
-      var pwds=clone.querySelectorAll('input[type="password"],[autocomplete*="password"],[autocomplete*="cc-"]');
-      for(var j=0;j<pwds.length;j++){pwds[j].value='[REDACTED_PASSWORD]';pwds[j].setAttribute('value','[REDACTED_PASSWORD]');}
-      var scripts=clone.querySelectorAll('script,style,noscript,svg');
-      for(var k=0;k<scripts.length;k++)scripts[k].remove();
-      rawText=(clone.innerText||clone.textContent||'').replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').trim().slice(0,6500);
+    if(document.body){
+      var walk=function(node){
+        if(!node||textLen>=6500)return;
+        if(node.nodeType===3){
+          var s=(node.nodeValue||'').replace(/[ \t\r\n]+/g,' ').trim();
+          if(s){
+            textChunks.push(s);
+            textLen+=s.length+1;
+          }
+          return;
+        }
+        if(node.nodeType!==1)return;
+        if(isHiddenSubtree(node))return;
+        var children=node.childNodes;
+        for(var c=0;c<children.length&&textLen<6500;c++)walk(children[c]);
+      };
+      walk(document.body);
     }
   }catch(e){}
+  var rawText=textChunks.join('\n').slice(0,6500);
+  var safeTitle=String(document.title||'').replace(/[\r\n\x00-\x1F`<>]+/g,' ').trim().slice(0,160);
   return JSON.stringify({
     url:location.href,
-    title:document.title||'',
+    title:safeTitle,
     untrusted_web_content:true,
     viewport:{width:window.innerWidth,height:window.innerHeight},
     scroll:{x:Math.round(window.scrollX),y:Math.round(window.scrollY)},

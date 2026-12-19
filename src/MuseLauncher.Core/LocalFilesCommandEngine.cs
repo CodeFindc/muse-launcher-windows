@@ -55,6 +55,7 @@ public sealed class LocalFilesCommandEngine
     private readonly string trashRoot;
     private readonly object trashGate = new();
     private readonly List<TrashedRecord> sessionTrash = new();
+    private readonly SemaphoreSlim heavyOpGate = new(4, 4);
 
     public LocalFilesCommandEngine(LocalFilesPolicy policy, string? trashRootDir = null)
     {
@@ -327,6 +328,7 @@ public sealed class LocalFilesCommandEngine
         var partial = false;
         string? partialReason = null;
         var permDenied = false;
+        var snap = policy.CaptureSnapshot();
 
         try
         {
@@ -335,7 +337,15 @@ public sealed class LocalFilesCommandEngine
                 scanned++;
                 if (IsSkippedEntry(fsi)) continue;
                 var full = LocalFilesPolicy.NormalizeDir(fsi.FullName);
-                if (policy.CheckDenylistOnly(full) != null) continue;
+                if (IsReparsePoint(fsi))
+                {
+                    var (resolved, _, _) = policy.ValidatePath(full);
+                    if (resolved == null) continue;
+                }
+                else if (policy.CheckDenylistOnly(full, snap) != null)
+                {
+                    continue;
+                }
                 entries.Add(ToEntryRecord(fsi, full));
                 if (scanned >= LocalFilesPolicy.MaxScanned)
                 {
@@ -381,12 +391,10 @@ public sealed class LocalFilesCommandEngine
 
         var recursive = BoolArg(args, "recursive", true);
         var query = Str(args, "query");
-        Regex? globRegex = null;
-        if (!string.IsNullOrEmpty(query) && (query.Contains('*') || query.Contains('?')))
-        {
-            var pattern = "^" + Regex.Escape(query).Replace("\\*", ".*").Replace("\\?", ".") + "$";
-            globRegex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        }
+        if (query.Length > 256)
+            return LocalFileCommandResult.Fail("invalid_params", "query must be at most 256 characters.");
+        var isGlobQuery = !string.IsNullOrEmpty(query) && (query.Contains('*') || query.Contains('?'));
+        var collapsedGlob = isGlobQuery ? CollapseConsecutiveWildcards(query) : "";
 
         var extFilter = Str(args, "extension").Trim().TrimStart('.');
         var minSize = NullableLongArg(args, "min_size_bytes");
@@ -394,10 +402,14 @@ public sealed class LocalFilesCommandEngine
         if (minSize.HasValue && maxSize.HasValue && minSize.Value > maxSize.Value)
             return LocalFileCommandResult.Fail("invalid_params", "min_size_bytes must not exceed max_size_bytes.");
 
-        var modAfter = ParseIsoDate(Str(args, "modified_after"));
-        var modBefore = ParseIsoDate(Str(args, "modified_before"));
-        var creAfter = ParseIsoDate(Str(args, "created_after"));
-        var creBefore = ParseIsoDate(Str(args, "created_before"));
+        if (!TryParseOptionalIsoDate(Str(args, "modified_after"), out var modAfter))
+            return LocalFileCommandResult.Fail("invalid_params", "modified_after must be a valid ISO 8601 date-time with time zone.");
+        if (!TryParseOptionalIsoDate(Str(args, "modified_before"), out var modBefore))
+            return LocalFileCommandResult.Fail("invalid_params", "modified_before must be a valid ISO 8601 date-time with time zone.");
+        if (!TryParseOptionalIsoDate(Str(args, "created_after"), out var creAfter))
+            return LocalFileCommandResult.Fail("invalid_params", "created_after must be a valid ISO 8601 date-time with time zone.");
+        if (!TryParseOptionalIsoDate(Str(args, "created_before"), out var creBefore))
+            return LocalFileCommandResult.Fail("invalid_params", "created_before must be a valid ISO 8601 date-time with time zone.");
 
         var matches = new List<FileEntryRecord>();
         var queue = new Queue<string>();
@@ -406,6 +418,7 @@ public sealed class LocalFilesCommandEngine
         var partial = false;
         string? partialReason = null;
         var permDenied = false;
+        var snap = policy.CaptureSnapshot();
         var sw = Stopwatch.StartNew();
 
         while (queue.Count > 0)
@@ -458,10 +471,20 @@ public sealed class LocalFilesCommandEngine
                 }
                 if (IsSkippedEntry(fsi)) continue;
                 var full = LocalFilesPolicy.NormalizeDir(fsi.FullName);
-                if (policy.CheckDenylistOnly(full) != null) continue;
+                var isReparse = IsReparsePoint(fsi);
+                if (isReparse)
+                {
+                    if (fsi is DirectoryInfo) continue;
+                    var (resolved, _, _) = policy.ValidatePath(full);
+                    if (resolved == null) continue;
+                }
+                else if (policy.CheckDenylistOnly(full, snap) != null)
+                {
+                    continue;
+                }
 
                 var isDir = fsi is DirectoryInfo;
-                if (isDir && recursive && !IsReparsePoint(fsi))
+                if (isDir && recursive && !isReparse)
                     queue.Enqueue(full);
 
                 if (kind == "file" && isDir) continue;
@@ -469,8 +492,8 @@ public sealed class LocalFilesCommandEngine
 
                 if (!string.IsNullOrEmpty(query))
                 {
-                    var nameOk = globRegex != null
-                        ? globRegex.IsMatch(fsi.Name)
+                    var nameOk = isGlobQuery
+                        ? GlobMatchIgnoreCase(fsi.Name, collapsedGlob)
                         : fsi.Name.Contains(query, StringComparison.OrdinalIgnoreCase);
                     if (!nameOk) continue;
                 }
@@ -514,7 +537,7 @@ public sealed class LocalFilesCommandEngine
         return LocalFileCommandResult.Success(payload, $"搜索命中 {matches.Count} 项 ({dir})");
     }
 
-    // ------------------- files.read ------------------- //
+    // ------------------- files.read（流式逐行读取，O(1) 堆内存防并发 OOM） ------------------- //
 
     private LocalFileCommandResult ExecuteRead(JsonObject args)
     {
@@ -524,76 +547,179 @@ public sealed class LocalFilesCommandEngine
         if (!File.Exists(path)) return LocalFileCommandResult.Fail("not_found", "No file or folder exists at that path.");
 
         var fi = new FileInfo(path);
-        if (fi.Length > LocalFilesPolicy.MaxFileBytes)
+        var fileLen = fi.Length;
+        if (fileLen > LocalFilesPolicy.MaxFileBytes)
             return LocalFileCommandResult.Fail("invalid_params", "That file is over 50 MB. Use files.upload to copy it to the VM.");
 
-        var rawBytes = File.ReadAllBytes(path);
-        if (LocalFilesPolicy.IsPasswordExportCsv(rawBytes))
+        // 仅读取头部最多 8 KiB 嗅探密码 CSV、图片魔数与文本编码，绝不将 50 MB 文件全量读入托管堆
+        var headLen = (int)Math.Min(8192, fileLen);
+        var head = new byte[headLen];
+        if (headLen > 0)
+        {
+            using var probeFs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var got = 0;
+            while (got < headLen)
+            {
+                var n = probeFs.Read(head, got, headLen - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            if (got < headLen) Array.Resize(ref head, got);
+        }
+
+        if (LocalFilesPolicy.IsPasswordExportCsv(head))
             return LocalFileCommandResult.Fail("permission_denied", "That file appears to be a password export, so it isn't available to the agent.");
 
-        var imgMime = DetectSupportedImageMime(rawBytes);
+        var imgMime = DetectSupportedImageMime(head);
         if (imgMime != null)
         {
-            if (rawBytes.Length > LocalFilesPolicy.ImageMaxBytes)
+            if (fileLen > LocalFilesPolicy.ImageMaxBytes)
                 return LocalFileCommandResult.Fail("invalid_params", "That image is over the 3 MB inline image limit. Use files.upload to copy the complete file to the VM.");
+            var imgBytes = File.ReadAllBytes(path);
             var imgPayload = new JsonObject
             {
                 ["ok"] = true,
                 ["path"] = path,
                 ["mime_type"] = imgMime,
-                ["size_bytes"] = rawBytes.Length,
+                ["size_bytes"] = imgBytes.Length,
             };
-            var att = new MuseNodeAttachment(Path.GetFileName(path), imgMime, rawBytes);
-            return LocalFileCommandResult.Success(imgPayload, $"读取图片 {Path.GetFileName(path)} ({rawBytes.Length / 1024} KB)", new[] { att });
+            var att = new MuseNodeAttachment(Path.GetFileName(path), imgMime, imgBytes);
+            return LocalFileCommandResult.Success(imgPayload, $"读取图片 {Path.GetFileName(path)} ({imgBytes.Length / 1024} KB)", new[] { att });
         }
 
-        if (!TryDecodeText(rawBytes, out var text, out _, out _))
+        if (!TryDetectTextEncoding(head, fileLen, out var encoding, out var bomBytes, out var isUtf8))
             return LocalFileCommandResult.Fail("invalid_params", "That file isn't UTF-8 or UTF-16 text and isn't a supported image. Use files.upload to copy the complete file to the VM.");
 
         var offsetVal = IntArg(args, "offset", IntArg(args, "start_line", 1));
         var startLine = Math.Max(1, offsetVal);
         var limit = Math.Max(1, IntArg(args, "limit", LocalFilesPolicy.ReadDefaultLines));
 
-        var lines = SplitLinesPreserveOrder(text);
-        var totalLines = lines.Count;
-        if (totalLines > 0 && startLine > totalLines)
-            return LocalFileCommandResult.Fail("invalid_params", $"offset is past the end of the file, which has {totalLines} line(s).");
-
         var sb = new StringBuilder();
         var usedBytes = 0;
         var emitted = 0;
+        var totalLines = 0;
         var truncated = false;
         string? truncatedReason = null;
+        var stopEmitting = false;
 
-        for (var idx = startLine - 1; idx < totalLines && emitted < limit; idx++)
+        try
         {
-            var line = lines[idx];
-            var lineBytes = Encoding.UTF8.GetByteCount(line) + (emitted > 0 ? 1 : 0);
-            if (usedBytes + lineBytes > LocalFilesPolicy.ReadMaxBytes)
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (bomBytes > 0) fs.Seek(bomBytes, SeekOrigin.Begin);
+            using var reader = new StreamReader(fs, encoding, detectEncodingFromByteOrderMarks: false, bufferSize: 16384);
+
+            // 逐行流式读取（校验 NUL 与非法字节，同时统计 totalLines，不持有整文件行列表）
+            var buf = new char[8192];
+            var lineSb = new StringBuilder(256);
+            var sawAnyChar = false;
+            var hasCharsOnLine = false;
+            var endedWithNewline = false;
+            var prevWasCr = false;
+            var lineOverflow = false;
+            const int MaxSingleLineChars = LocalFilesPolicy.ReadMaxBytes * 2;
+
+            void FinishLine()
             {
-                if (emitted == 0)
+                totalLines++;
+                if (!stopEmitting && totalLines >= startLine && emitted < limit)
                 {
-                    var clipped = ClipUtf8(line, LocalFilesPolicy.ReadMaxBytes);
-                    sb.Append(clipped);
-                    emitted = 1;
-                    truncated = true;
-                    truncatedReason = "line_too_long";
+                    var line = lineSb.ToString();
+                    var lineBytes = Encoding.UTF8.GetByteCount(line) + (emitted > 0 ? 1 : 0);
+                    if (lineOverflow || usedBytes + lineBytes > LocalFilesPolicy.ReadMaxBytes)
+                    {
+                        if (emitted == 0)
+                        {
+                            var clipped = ClipUtf8(line, LocalFilesPolicy.ReadMaxBytes);
+                            sb.Append(clipped);
+                            emitted = 1;
+                            truncated = true;
+                            truncatedReason = "line_too_long";
+                        }
+                        else
+                        {
+                            truncated = true;
+                            truncatedReason = "byte_limit";
+                        }
+                        stopEmitting = true;
+                    }
+                    else
+                    {
+                        if (emitted > 0) { sb.Append('\n'); usedBytes++; }
+                        sb.Append(line);
+                        usedBytes += Encoding.UTF8.GetByteCount(line);
+                        emitted++;
+                    }
                 }
-                else
-                {
-                    truncated = true;
-                    truncatedReason = "byte_limit";
-                }
-                break;
+                lineSb.Clear();
+                lineOverflow = false;
+                hasCharsOnLine = false;
             }
-            if (emitted > 0) { sb.Append('\n'); usedBytes++; }
-            sb.Append(line);
-            usedBytes += Encoding.UTF8.GetByteCount(line);
-            emitted++;
+
+            while (true)
+            {
+                var n = reader.Read(buf, 0, buf.Length);
+                if (n <= 0) break;
+                sawAnyChar = true;
+                for (var i = 0; i < n; i++)
+                {
+                    var c = buf[i];
+                    if (c == '\0')
+                        return LocalFileCommandResult.Fail("invalid_params", "That file isn't UTF-8 or UTF-16 text and isn't a supported image. Use files.upload to copy the complete file to the VM.");
+
+                    if (prevWasCr)
+                    {
+                        prevWasCr = false;
+                        if (c == '\n')
+                        {
+                            endedWithNewline = true;
+                            continue;
+                        }
+                    }
+
+                    if (c == '\r')
+                    {
+                        FinishLine();
+                        prevWasCr = true;
+                        endedWithNewline = true;
+                    }
+                    else if (c == '\n')
+                    {
+                        FinishLine();
+                        endedWithNewline = true;
+                    }
+                    else
+                    {
+                        endedWithNewline = false;
+                        hasCharsOnLine = true;
+                        // 仅当该行处于目标窗口内时才缓存字符，其余行直接丢弃，保持恒定内存占用
+                        if (!stopEmitting && (totalLines + 1) >= startLine && emitted < limit)
+                        {
+                            if (lineSb.Length < MaxSingleLineChars)
+                                lineSb.Append(c);
+                            else
+                                lineOverflow = true;
+                        }
+                    }
+                }
+            }
+
+            if (sawAnyChar)
+            {
+                if (hasCharsOnLine || endedWithNewline)
+                    FinishLine();
+            }
+        }
+        catch (DecoderFallbackException)
+        {
+            return LocalFileCommandResult.Fail("invalid_params", "That file isn't UTF-8 or UTF-16 text and isn't a supported image. Use files.upload to copy the complete file to the VM.");
         }
 
+        if (totalLines > 0 && startLine > totalLines)
+            return LocalFileCommandResult.Fail("invalid_params", $"offset is past the end of the file, which has {totalLines} line(s).");
+
         var nextLine = startLine + emitted;
-        var eof = totalLines == 0 || (nextLine > totalLines && truncatedReason != "line_too_long");
+        var hasMoreLines = totalLines > 0 && nextLine <= totalLines;
+        var eof = totalLines == 0 || !hasMoreLines;
         if (!eof && !truncated)
             truncated = true;
 
@@ -607,11 +733,11 @@ public sealed class LocalFilesCommandEngine
             ["total_lines"] = totalLines,
             ["truncated"] = truncated,
             ["eof"] = eof,
-            ["size_bytes"] = rawBytes.Length,
+            ["size_bytes"] = fileLen,
         };
         if (truncated)
         {
-            if (!eof) payload["next_offset"] = nextLine;
+            if (hasMoreLines) payload["next_offset"] = nextLine;
             if (!string.IsNullOrEmpty(truncatedReason)) payload["truncated_reason"] = truncatedReason;
             payload["upload_hint"] = "Use files.upload with this path to copy the complete file to the VM without inline content limits.";
         }
@@ -629,7 +755,7 @@ public sealed class LocalFilesCommandEngine
         if (hasContent && hasVmPath)
             return LocalFileCommandResult.Fail("invalid_params", "files.write accepts either content or vm_path, not both.");
 
-        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"));
+        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"), rejectTopLevelReparsePoint: true);
         if (path == null) return LocalFileCommandResult.Fail(errCode!, errMsg!);
         if (Directory.Exists(path)) return LocalFileCommandResult.Fail("invalid_params", "That path is a folder, not a file.");
 
@@ -685,7 +811,7 @@ public sealed class LocalFilesCommandEngine
 
     private LocalFileCommandResult ExecuteEdit(JsonObject args)
     {
-        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"));
+        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"), rejectTopLevelReparsePoint: true);
         if (path == null) return LocalFileCommandResult.Fail(errCode!, errMsg!);
         if (Directory.Exists(path)) return LocalFileCommandResult.Fail("invalid_params", "That path is a folder, not a file.");
         if (!File.Exists(path)) return LocalFileCommandResult.Fail("not_found", "No file or folder exists at that path.");
@@ -702,10 +828,19 @@ public sealed class LocalFilesCommandEngine
             return LocalFileCommandResult.Fail("invalid_params", "old_text and new_text are identical, so there is nothing to change.");
 
         var fi = new FileInfo(path);
-        if (fi.Length > LocalFilesPolicy.MaxFileBytes)
-            return LocalFileCommandResult.Fail("invalid_params", "That file is over 50 MB, too large to edit.");
+        if (fi.Length > LocalFilesPolicy.WriteMaxBytes)
+            return LocalFileCommandResult.Fail("invalid_params", "That file is over 10 MB, too large to edit in place.");
 
-        var raw = File.ReadAllBytes(path);
+        heavyOpGate.Wait();
+        byte[] raw;
+        try
+        {
+            raw = File.ReadAllBytes(path);
+        }
+        finally
+        {
+            heavyOpGate.Release();
+        }
         if (LocalFilesPolicy.IsPasswordExportCsv(raw))
             return LocalFileCommandResult.Fail("permission_denied", "That file appears to be a password export.");
         if (!TryDecodeText(raw, out var text, out var encoding, out var newline))
@@ -719,7 +854,8 @@ public sealed class LocalFilesCommandEngine
         var first = text.IndexOf(normOld, StringComparison.Ordinal);
         if (first < 0)
             return LocalFileCommandResult.Fail("not_found", "old_text wasn't found in the file. Copy it verbatim from files.read.");
-        var second = text.IndexOf(normOld, first + normOld.Length, StringComparison.Ordinal);
+        // 从 first + 1 查找二次匹配，防止 "aaa" 匹配 "aaaa" 时漏判重叠多匹配
+        var second = text.IndexOf(normOld, first + 1, StringComparison.Ordinal);
         if (second >= 0)
             return LocalFileCommandResult.Fail("invalid_params", "old_text appears more than once in the file. Include more surrounding text so it matches exactly one place.");
 
@@ -743,7 +879,7 @@ public sealed class LocalFilesCommandEngine
 
     private LocalFileCommandResult ExecuteMkdir(JsonObject args)
     {
-        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"));
+        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"), rejectTopLevelReparsePoint: true);
         if (path == null) return LocalFileCommandResult.Fail(errCode!, errMsg!);
         var createIntermediates = BoolArg(args, "create_intermediates", false);
 
@@ -766,9 +902,9 @@ public sealed class LocalFilesCommandEngine
 
     private LocalFileCommandResult ExecuteRename(JsonObject args)
     {
-        var (from, fc, fm) = policy.ValidatePath(Str(args, "from_path"));
+        var (from, fc, fm) = policy.ValidatePath(Str(args, "from_path"), rejectTopLevelReparsePoint: true);
         if (from == null) return LocalFileCommandResult.Fail(fc!, fm!);
-        var (to, tc, tm) = policy.ValidatePath(Str(args, "to_path"));
+        var (to, tc, tm) = policy.ValidatePath(Str(args, "to_path"), rejectTopLevelReparsePoint: true);
         if (to == null) return LocalFileCommandResult.Fail(tc!, tm!);
 
         if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase))
@@ -785,8 +921,11 @@ public sealed class LocalFilesCommandEngine
         {
             if (LocalFilesPolicy.IsWithin(to, from))
                 return LocalFileCommandResult.Fail("invalid_params", "A folder can't be moved into itself.");
-            if (policy.EnclosesProtectedRoot(from))
-                return LocalFileCommandResult.Fail("permission_denied", "That folder encloses a protected or blocked folder.");
+            if (policy.EnclosesProtectedRoot(to))
+                return LocalFileCommandResult.Fail("permission_denied", "Destination path encloses or targets a protected, credential, root, or blocked folder.");
+            var subtreeDeny = policy.CheckSubtreeSafeForMutation(from);
+            if (subtreeDeny != null)
+                return LocalFileCommandResult.Fail(subtreeDeny.Value.Code, subtreeDeny.Value.Message);
             var fromRoot = Path.GetPathRoot(from);
             var toRoot = Path.GetPathRoot(to);
             if (!string.Equals(fromRoot, toRoot, StringComparison.OrdinalIgnoreCase))
@@ -801,7 +940,7 @@ public sealed class LocalFilesCommandEngine
             var parent = Path.GetDirectoryName(to);
             if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
                 return LocalFileCommandResult.Fail("not_found", "Destination parent folder does not exist.");
-            File.Move(from, to);
+            MoveFileAcrossOrSameDrive(from, to);
         }
 
         return LocalFileCommandResult.Success(
@@ -811,9 +950,9 @@ public sealed class LocalFilesCommandEngine
 
     private LocalFileCommandResult ExecuteCopy(JsonObject args, CancellationToken ct)
     {
-        var (from, fc, fm) = policy.ValidatePath(Str(args, "from_path"));
+        var (from, fc, fm) = policy.ValidatePath(Str(args, "from_path"), rejectTopLevelReparsePoint: true);
         if (from == null) return LocalFileCommandResult.Fail(fc!, fm!);
-        var (to, tc, tm) = policy.ValidatePath(Str(args, "to_path"));
+        var (to, tc, tm) = policy.ValidatePath(Str(args, "to_path"), rejectTopLevelReparsePoint: true);
         if (to == null) return LocalFileCommandResult.Fail(tc!, tm!);
 
         if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase))
@@ -840,12 +979,15 @@ public sealed class LocalFilesCommandEngine
                 $"已复制文件 {Path.GetFileName(from)}");
         }
 
+        var snap = policy.CaptureSnapshot();
         if (LocalFilesPolicy.IsWithin(to, from))
             return LocalFileCommandResult.Fail("invalid_params", "A folder can't be copied into itself.");
-        if (policy.EnclosesProtectedRoot(from))
+        if (policy.EnclosesProtectedRoot(from, snap))
             return LocalFileCommandResult.Fail("permission_denied", "That folder encloses a protected or blocked folder.");
+        if (policy.EnclosesProtectedRoot(to, snap))
+            return LocalFileCommandResult.Fail("permission_denied", "Destination path encloses or targets a protected, credential, root, or blocked folder.");
 
-        // 预扫描校验 2 GiB / 50,000 项 / 禁止含符号链接或黑名单子项
+        // 预扫描校验 2 GiB / 50,000 项 / 禁止含符号链接或源/目标黑名单子项
         long totalBytes = 0;
         var items = new List<(string Src, string Rel, bool IsDir)>();
         var queue = new Queue<string>();
@@ -859,9 +1001,12 @@ public sealed class LocalFilesCommandEngine
                 if (IsReparsePoint(fsi))
                     return LocalFileCommandResult.Fail("invalid_params", "That folder holds a link or junction, so files.copy won't copy it as a whole.");
                 var full = LocalFilesPolicy.NormalizeDir(fsi.FullName);
-                if (policy.CheckDenylistOnly(full) != null)
+                if (policy.CheckDenylistOnly(full, snap) != null)
                     return LocalFileCommandResult.Fail("permission_denied", "That folder holds protected or credential items and can't be copied as a whole.");
                 var rel = Path.GetRelativePath(from, full);
+                var destNorm = LocalFilesPolicy.NormalizeDir(Path.Combine(to, rel));
+                if (policy.CheckDenylistOnly(destNorm, snap) != null)
+                    return LocalFileCommandResult.Fail("permission_denied", "Destination folder would create protected or credential items and is refused.");
                 var isDir = fsi is DirectoryInfo;
                 items.Add((full, rel, isDir));
                 if (!isDir && fsi is FileInfo ff) totalBytes += ff.Length;
@@ -924,7 +1069,7 @@ public sealed class LocalFilesCommandEngine
 
         foreach (var rp in rawPaths)
         {
-            var (canonical, errCode, errMsg) = policy.ValidatePath(rp);
+            var (canonical, errCode, errMsg) = policy.ValidatePath(rp, rejectTopLevelReparsePoint: true);
             if (canonical == null)
             {
                 failedCount++;
@@ -943,12 +1088,16 @@ public sealed class LocalFilesCommandEngine
                 results.Add(new JsonObject { ["path"] = canonical, ["status"] = "failed", ["message"] = "No file or folder exists at that path." });
                 continue;
             }
-            if (Directory.Exists(canonical) && policy.EnclosesProtectedRoot(canonical))
+            if (Directory.Exists(canonical))
             {
-                failedCount++;
-                results.Add(new JsonObject { ["path"] = canonical, ["status"] = "failed", ["message"] = "That folder holds protected or blocked paths." });
-                permDeniedPaths.Add(canonical);
-                continue;
+                var subtreeDeny = policy.CheckSubtreeSafeForMutation(canonical);
+                if (subtreeDeny != null)
+                {
+                    failedCount++;
+                    results.Add(new JsonObject { ["path"] = canonical, ["status"] = "failed", ["message"] = subtreeDeny.Value.Message });
+                    if (subtreeDeny.Value.Code == "permission_denied") permDeniedPaths.Add(canonical);
+                    continue;
+                }
             }
 
             try
@@ -970,7 +1119,7 @@ public sealed class LocalFilesCommandEngine
                     if (string.IsNullOrEmpty(leaf)) leaf = "item";
                     var trashedPath = Path.Combine(slotDir, leaf);
                     var isDir = Directory.Exists(canonical);
-                    if (isDir) MoveDirectoryAcrossOrSameDrive(canonical, trashedPath);
+                    if (isDir) MoveDirectoryAcrossOrSameDrive(canonical, trashedPath, checkSourceDenylist: true);
                     else MoveFileAcrossOrSameDrive(canonical, trashedPath);
 
                     lock (trashGate)
@@ -1017,7 +1166,7 @@ public sealed class LocalFilesCommandEngine
 
     private LocalFileCommandResult ExecuteRestore(JsonObject args)
     {
-        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"));
+        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"), rejectTopLevelReparsePoint: true);
         if (path == null) return LocalFileCommandResult.Fail(errCode!, errMsg!);
         if (File.Exists(path) || Directory.Exists(path))
             return LocalFileCommandResult.Fail("invalid_params", "Something is at that path again, and restoring would overwrite it.");
@@ -1030,6 +1179,8 @@ public sealed class LocalFilesCommandEngine
                 if (string.Equals(sessionTrash[i].OriginalPath, path, StringComparison.OrdinalIgnoreCase))
                 {
                     found = sessionTrash[i];
+                    // 原子弹出防止并发 files.restore 重复消费同一条回收站记录；失败时放回
+                    sessionTrash.RemoveAt(i);
                     break;
                 }
             }
@@ -1037,12 +1188,31 @@ public sealed class LocalFilesCommandEngine
         if (found == null || (!File.Exists(found.TrashedPath) && !Directory.Exists(found.TrashedPath)))
             return LocalFileCommandResult.Fail("permission_denied", "Only items files.trash moved since Muse started can be restored, and none matched that path.");
 
-        var parent = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-        if (found.IsDirectory) MoveDirectoryAcrossOrSameDrive(found.TrashedPath, path);
-        else MoveFileAcrossOrSameDrive(found.TrashedPath, path);
+        try
+        {
+            if (found.IsDirectory)
+            {
+                var snap = policy.CaptureSnapshot();
+                if (policy.EnclosesProtectedRoot(path, snap))
+                    throw new UnauthorizedAccessException("Restore target encloses a protected or blocked folder.");
+                // 即使同盘重命名，也要对拟恢复的目标子树重新校验黑名单/用户新增屏蔽目录与软链
+                VerifyRestoreSubtreeAllowed(found.TrashedPath, path, snap);
+            }
 
-        lock (trashGate) sessionTrash.Remove(found);
+            var parent = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            if (found.IsDirectory) MoveDirectoryAcrossOrSameDrive(found.TrashedPath, path, checkSourceDenylist: false);
+            else MoveFileAcrossOrSameDrive(found.TrashedPath, path);
+        }
+        catch
+        {
+            if (File.Exists(found.TrashedPath) || Directory.Exists(found.TrashedPath))
+            {
+                lock (trashGate) sessionTrash.Add(found);
+            }
+            throw;
+        }
+
         try
         {
             var slotDir = Path.GetDirectoryName(found.TrashedPath);
@@ -1052,6 +1222,36 @@ public sealed class LocalFilesCommandEngine
         catch { }
 
         return LocalFileCommandResult.Success(new JsonObject { ["ok"] = true, ["path"] = path }, $"已恢复 {path}");
+    }
+
+    private void VerifyRestoreSubtreeAllowed(string trashedRoot, string destRoot, LocalFilesPolicy.PolicyConfigSnapshot snap)
+    {
+        var queue = new Queue<(string Src, string Dst, int Depth)>();
+        queue.Enqueue((trashedRoot, destRoot, 0));
+        var scanned = 0;
+        while (queue.Count > 0)
+        {
+            var (curSrc, curDst, depth) = queue.Dequeue();
+            if (depth > 64)
+                throw new UnauthorizedAccessException("Restore folder nesting is too deep.");
+            foreach (var fsi in new DirectoryInfo(curSrc).EnumerateFileSystemInfos())
+            {
+                scanned++;
+                if (scanned > LocalFilesPolicy.CopyMaxItems)
+                    throw new IOException("Restore folder exceeds maximum item limit.");
+                if (IsReparsePoint(fsi))
+                    throw new UnauthorizedAccessException("Restore folder contains a symbolic link or junction.");
+                var nextDst = LocalFilesPolicy.NormalizeDir(Path.Combine(curDst, fsi.Name));
+                if (policy.CheckDenylistOnly(nextDst, snap) != null)
+                    throw new UnauthorizedAccessException("Restore target contains a path now blocked or protected.");
+                if (fsi is DirectoryInfo)
+                {
+                    if (policy.EnclosesProtectedRoot(nextDst, snap))
+                        throw new UnauthorizedAccessException("Restore target encloses a protected or blocked folder.");
+                    queue.Enqueue((fsi.FullName, nextDst, depth + 1));
+                }
+            }
+        }
     }
 
     // ------------------- files.upload & files.download ------------------- //
@@ -1097,7 +1297,7 @@ public sealed class LocalFilesCommandEngine
         if (vmPath == null)
             return LocalFileCommandResult.Fail("invalid_params", "vm_path must name one file relative to the VM home, such as outputs/report.pdf.");
 
-        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"));
+        var (path, errCode, errMsg) = policy.ValidatePath(Str(args, "path"), rejectTopLevelReparsePoint: true);
         if (path == null) return LocalFileCommandResult.Fail(errCode!, errMsg!);
         if (File.Exists(path) || Directory.Exists(path))
             return LocalFileCommandResult.Fail("invalid_params", "Destination already exists. files.download never overwrites.");
@@ -1259,34 +1459,90 @@ public sealed class LocalFilesCommandEngine
         return null;
     }
 
+    private static bool TryDetectTextEncoding(byte[] head, long totalLen, out Encoding encoding, out int bomBytes, out bool isUtf8)
+    {
+        encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        bomBytes = 0;
+        isUtf8 = true;
+
+        // 显式拒绝 UTF-32 LE/BE（FF FE 00 00 与 00 00 FE FF），绝不把 UTF-32 误判成 UTF-16 LE
+        if (head.Length >= 4 && head[0] == 0xFF && head[1] == 0xFE && head[2] == 0x00 && head[3] == 0x00)
+            return false;
+        if (head.Length >= 4 && head[0] == 0x00 && head[1] == 0x00 && head[2] == 0xFE && head[3] == 0xFF)
+            return false;
+
+        if (head.Length >= 2 && head[0] == 0xFF && head[1] == 0xFE)
+        {
+            if ((totalLen - 2) % 2 != 0) return false;
+            var u16 = new UnicodeEncoding(bigEndian: false, byteOrderMark: true, throwOnInvalidBytes: true);
+            if (!LooksValidUtf16Head(head, u16)) return false;
+            encoding = u16;
+            bomBytes = 2;
+            isUtf8 = false;
+            return true;
+        }
+        if (head.Length >= 2 && head[0] == 0xFE && head[1] == 0xFF)
+        {
+            if ((totalLen - 2) % 2 != 0) return false;
+            var u16Be = new UnicodeEncoding(bigEndian: true, byteOrderMark: true, throwOnInvalidBytes: true);
+            if (!LooksValidUtf16Head(head, u16Be)) return false;
+            encoding = u16Be;
+            bomBytes = 2;
+            isUtf8 = false;
+            return true;
+        }
+
+        var hasUtf8Bom = head.Length >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF;
+        bomBytes = hasUtf8Bom ? 3 : 0;
+        if (Array.IndexOf(head, (byte)0, bomBytes) >= 0) return false;
+        encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: hasUtf8Bom, throwOnInvalidBytes: true);
+        isUtf8 = true;
+        return true;
+    }
+
+    private static bool LooksValidUtf16Head(byte[] head, Encoding u16)
+    {
+        var payloadLen = (head.Length - 2) & ~1;
+        if (payloadLen <= 0) return true;
+        try
+        {
+            // 若头部正好落在代理项高半区边界，允许退后 2 字节校验
+            var checkLen = payloadLen;
+            string sample;
+            try { sample = u16.GetString(head, 2, checkLen); }
+            catch (DecoderFallbackException) when (checkLen >= 2)
+            {
+                sample = u16.GetString(head, 2, checkLen - 2);
+            }
+            var badCtrl = 0;
+            foreach (var ch in sample)
+            {
+                if (ch == '\0') return false;
+                if (ch < 0x20 && ch is not ('\r' or '\n' or '\t')) badCtrl++;
+            }
+            return sample.Length == 0 || badCtrl * 20 <= sample.Length;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static bool TryDecodeText(byte[] raw, out string text, out Encoding encoding, out string newline)
     {
         text = "";
         encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
         newline = "\n";
 
-        if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
-        {
-            encoding = Encoding.Unicode;
-            text = encoding.GetString(raw, 2, raw.Length - 2);
-            newline = DetectNewline(text);
-            return true;
-        }
-        if (raw.Length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF)
-        {
-            encoding = Encoding.BigEndianUnicode;
-            text = encoding.GetString(raw, 2, raw.Length - 2);
-            newline = DetectNewline(text);
-            return true;
-        }
-        var hasUtf8Bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
-        var start = hasUtf8Bom ? 3 : 0;
-        if (Array.IndexOf(raw, (byte)0, start) >= 0) return false;
+        if (!TryDetectTextEncoding(raw, raw.Length, out var detected, out var bomBytes, out _))
+            return false;
+
         try
         {
-            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: hasUtf8Bom, throwOnInvalidBytes: true);
-            text = strictUtf8.GetString(raw, start, raw.Length - start);
-            encoding = strictUtf8;
+            var decoded = detected.GetString(raw, bomBytes, raw.Length - bomBytes);
+            if (decoded.IndexOf('\0') >= 0) return false;
+            text = decoded;
+            encoding = detected;
             newline = DetectNewline(text);
             return true;
         }
@@ -1384,38 +1640,185 @@ public sealed class LocalFilesCommandEngine
         catch { return false; }
     }
 
+    private const int HResultErrorNotSameDevice = unchecked((int)0x80070011); // Win32 ERROR_NOT_SAME_DEVICE (17)
+
     private static void MoveFileAcrossOrSameDrive(string src, string dst)
     {
-        try { File.Move(src, dst, overwrite: false); }
-        catch (IOException)
+        var sameRoot = string.Equals(Path.GetPathRoot(src), Path.GetPathRoot(dst), StringComparison.OrdinalIgnoreCase);
+        if (sameRoot)
         {
-            File.Copy(src, dst, overwrite: false);
+            try
+            {
+                File.Move(src, dst, overwrite: false);
+                return;
+            }
+            catch (IOException ex) when (ex.HResult == HResultErrorNotSameDevice)
+            {
+                // 同盘符下的独立卷挂载点跨卷场景，继续走受控跨卷回退；同盘锁文件等错误直接抛出不半毁
+            }
+        }
+
+        // 跨卷移动必须强制校验 2 GiB 上限，杜绝 .NET File.Move (MOVEFILE_COPY_ALLOWED) 绕过上限执行无界跨盘拷贝
+        var fi = new FileInfo(src);
+        if (fi.Length > LocalFilesPolicy.CopyMaxBytes)
+            throw new IOException("File exceeds 2 GiB limit for cross-drive move.");
+
+        File.Copy(src, dst, overwrite: false);
+        try
+        {
             File.Delete(src);
         }
-    }
-
-    private static void MoveDirectoryAcrossOrSameDrive(string src, string dst)
-    {
-        try { Directory.Move(src, dst); }
-        catch (IOException)
+        catch
         {
-            CopyDirectoryRecursive(src, dst);
-            Directory.Delete(src, recursive: true);
+            // 单文件删除失败时源完好无损，清理已复制的目标副本以保证事务回滚
+            try { if (File.Exists(dst)) File.Delete(dst); } catch { }
+            throw;
         }
     }
 
-    private static void CopyDirectoryRecursive(string src, string dst)
+    private void MoveDirectoryAcrossOrSameDrive(string src, string dst, bool checkSourceDenylist)
     {
-        Directory.CreateDirectory(dst);
-        foreach (var f in Directory.EnumerateFiles(src))
-            File.Copy(f, Path.Combine(dst, Path.GetFileName(f)), overwrite: false);
-        foreach (var d in Directory.EnumerateDirectories(src))
-            CopyDirectoryRecursive(d, Path.Combine(dst, Path.GetFileName(d)));
+        var sameRoot = string.Equals(Path.GetPathRoot(src), Path.GetPathRoot(dst), StringComparison.OrdinalIgnoreCase);
+        if (sameRoot)
+        {
+            try
+            {
+                Directory.Move(src, dst);
+                return;
+            }
+            catch (IOException ex) when (ex.HResult == HResultErrorNotSameDevice)
+            {
+                // 同盘符下的独立卷挂载点跨卷场景，继续走受控跨卷回退；同盘锁文件等错误直接抛出
+            }
+        }
+
+        // 跨卷移动回退：严格拒绝符号链接/联接/循环/黑名单项，并强制上限保护；复制阶段失败自动回滚部分目标目录
+        var snap = policy.CaptureSnapshot();
+        var items = 0;
+        long bytes = 0;
+        try
+        {
+            SafeCopyDirectoryRecursive(src, dst, depth: 0, checkSourceDenylist, snap, ref items, ref bytes);
+        }
+        catch
+        {
+            try { if (Directory.Exists(dst)) Directory.Delete(dst, recursive: true); } catch { }
+            throw;
+        }
+        Directory.Delete(src, recursive: true);
     }
 
-    private static DateTimeOffset? ParseIsoDate(string raw)
-        => string.IsNullOrWhiteSpace(raw) ? null
-            : (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto) ? dto : null);
+    private void SafeCopyDirectoryRecursive(
+        string src, string dst, int depth, bool checkSourceDenylist, LocalFilesPolicy.PolicyConfigSnapshot snap, ref int items, ref long bytes)
+    {
+        if (depth > 64)
+            throw new UnauthorizedAccessException("Folder nesting is too deep to move safely.");
+
+        var srcInfo = new DirectoryInfo(src);
+        if (IsReparsePoint(srcInfo))
+            throw new UnauthorizedAccessException("Refusing to follow symbolic link or junction during directory move.");
+
+        Directory.CreateDirectory(dst);
+        foreach (var fsi in srcInfo.EnumerateFileSystemInfos())
+        {
+            if (IsReparsePoint(fsi))
+                throw new UnauthorizedAccessException("Directory contains symbolic link or junction; move refused.");
+
+            var srcFull = LocalFilesPolicy.NormalizeDir(fsi.FullName);
+            var dstFull = Path.Combine(dst, fsi.Name);
+            if (checkSourceDenylist && policy.CheckDenylistOnly(srcFull, snap) != null)
+                throw new UnauthorizedAccessException("Directory contains protected or credential items; move refused.");
+            if (!checkSourceDenylist && policy.CheckDenylistOnly(LocalFilesPolicy.NormalizeDir(dstFull), snap) != null)
+                throw new UnauthorizedAccessException("Restore target contains protected or credential items; move refused.");
+
+            items++;
+            if (items > LocalFilesPolicy.CopyMaxItems)
+                throw new IOException("Directory exceeds maximum item limit for cross-drive move.");
+
+            if (fsi is DirectoryInfo)
+            {
+                SafeCopyDirectoryRecursive(srcFull, dstFull, depth + 1, checkSourceDenylist, snap, ref items, ref bytes);
+            }
+            else if (fsi is FileInfo fi)
+            {
+                bytes += fi.Length;
+                if (bytes > LocalFilesPolicy.CopyMaxBytes)
+                    throw new IOException("Directory exceeds 2 GiB limit for cross-drive move.");
+                File.Copy(srcFull, dstFull, overwrite: false);
+            }
+        }
+    }
+
+    private static string CollapseConsecutiveWildcards(string pattern)
+    {
+        var sb = new StringBuilder(pattern.Length);
+        var prevStar = false;
+        foreach (var c in pattern)
+        {
+            if (c == '*')
+            {
+                if (!prevStar) sb.Append('*');
+                prevStar = true;
+            }
+            else
+            {
+                sb.Append(c);
+                prevStar = false;
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>无回溯 O(N*M) 迭代通配符匹配（支持 * 与 ?，大小写不敏感，100% 免疫 ReDoS）。</summary>
+    internal static bool GlobMatchIgnoreCase(string text, string pattern)
+    {
+        var ti = 0;
+        var pi = 0;
+        var starIdx = -1;
+        var matchIdx = 0;
+        while (ti < text.Length)
+        {
+            if (pi < pattern.Length && (pattern[pi] == '?' || char.ToUpperInvariant(pattern[pi]) == char.ToUpperInvariant(text[ti])))
+            {
+                ti++;
+                pi++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starIdx = pi++;
+                matchIdx = ti;
+            }
+            else if (starIdx != -1)
+            {
+                pi = starIdx + 1;
+                ti = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (pi < pattern.Length && pattern[pi] == '*') pi++;
+        return pi == pattern.Length;
+    }
+
+    private static bool TryParseOptionalIsoDate(string raw, out DateTimeOffset? value)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            value = null;
+            return true;
+        }
+        var trimmed = raw.Trim();
+        // 支持标准 ISO-8601 带时区（Z 或 +/-HH:mm）与常见日期格式，非法日期直接报 invalid_params
+        if (DateTimeOffset.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind | DateTimeStyles.AssumeUniversal, out var dto))
+        {
+            value = dto.ToUniversalTime();
+            return true;
+        }
+        value = null;
+        return false;
+    }
 
     private static string ShortPaths(string rawJson)
     {

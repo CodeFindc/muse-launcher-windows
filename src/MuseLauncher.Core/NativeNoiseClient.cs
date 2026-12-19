@@ -100,11 +100,13 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
     private readonly string appVersion;
 
     private readonly object stateLock = new();
+    private readonly SemaphoreSlim connectGate = new(1, 1);
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private readonly ConcurrentDictionary<long, Pending> pending = new();
     private readonly Dictionary<long, Assembly> assemblies = new();
 
     private volatile ClientWebSocket? ws;
+    private volatile bool disposed;
     private ProxyTransportLease? proxyLease;
     private CancellationTokenSource? receiveCts;
     private TaskCompletionSource<bool>? handshakeDone;
@@ -184,74 +186,105 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
 
     public async Task ConnectAsync(CancellationToken ct = default)
     {
-        await CloseAsync().ConfigureAwait(false);
-        lock (stateLock)
-        {
-            failure = null;
-            stage = "connect";
-            handshakeEstablished = false;
-            noise = new NoiseXX();
-            sendCs?.Dispose();
-            recvCs?.Dispose();
-            sendCs = null;
-            recvCs = null;
-            handshakeDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            lock (assemblies) assemblies.Clear();
-        }
-
-        var wsUri = BuildWsUri();
-        var lease = await ProxyTransportLease.AcquireAsync(rawProxy, ct).ConfigureAwait(false);
-        proxyLease = lease;
-        proxyMode = lease.Mode;
-
-        var socket = new ClientWebSocket();
-        socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
-        socket.Options.SetRequestHeader("Origin", "https://muse.ai");
-        socket.Options.SetRequestHeader("User-Agent", userAgent);
-        socket.Options.SetRequestHeader("Accept-Language", acceptLanguage);
-        if (lease.Proxy != null)
-            socket.Options.Proxy = lease.Proxy;
-
-        ws = socket;
-        var cts = new CancellationTokenSource();
-        receiveCts = cts;
-
+        ObjectDisposedException.ThrowIf(disposed, this);
+        await connectGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            connectTimeout.CancelAfter(TimeSpan.FromSeconds(25));
-            await socket.ConnectAsync(wsUri, connectTimeout.Token).ConfigureAwait(false);
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (IsConnected) return;
 
-            stage = "write-msg1";
-            // 首帧 payload：protobuf field 1 (0a), length 32 (20), 32 字节随机 nonce
-            var nonce = NoiseXX.RandomBytes(32);
-            var msg1Payload = new byte[34];
-            msg1Payload[0] = 0x0a;
-            msg1Payload[1] = 0x20;
-            Array.Copy(nonce, 0, msg1Payload, 2, 32);
+            await CloseConnectionOnlyAsync().ConfigureAwait(false);
+            ObjectDisposedException.ThrowIf(disposed, this);
 
-            byte[] msg1;
-            lock (stateLock) { msg1 = noise!.WriteMessage1(msg1Payload); }
-            await socket.SendAsync(msg1, WebSocketMessageType.Binary, true, connectTimeout.Token).ConfigureAwait(false);
+            lock (stateLock)
+            {
+                failure = null;
+                stage = "connect";
+                handshakeEstablished = false;
+                noise = new NoiseXX();
+                sendCs?.Dispose();
+                recvCs?.Dispose();
+                sendCs = null;
+                recvCs = null;
+                handshakeDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (assemblies) assemblies.Clear();
+            }
 
-            stage = "wait-msg2";
-            _ = ReceiveLoopAsync(socket, cts.Token);
+            var wsUri = BuildWsUri();
+            var lease = await ProxyTransportLease.AcquireAsync(rawProxy, ct).ConfigureAwait(false);
+            if (disposed)
+            {
+                try { await lease.DisposeAsync().ConfigureAwait(false); } catch { }
+                throw new ObjectDisposedException(nameof(NativeNoiseClient));
+            }
+            var oldLease = Interlocked.Exchange(ref proxyLease, lease);
+            if (oldLease != null)
+            {
+                try { await oldLease.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
+            proxyMode = lease.Mode;
 
-            using var hsTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            hsTimeout.CancelAfter(TimeSpan.FromSeconds(25));
-            await handshakeDone!.Task.WaitAsync(hsTimeout.Token).ConfigureAwait(false);
-            if (failure != null) throw failure;
+            var socket = new ClientWebSocket();
+            socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(25);
+            socket.Options.SetRequestHeader("Origin", "https://muse.ai");
+            socket.Options.SetRequestHeader("User-Agent", userAgent);
+            socket.Options.SetRequestHeader("Accept-Language", acceptLanguage);
+            if (lease.Proxy != null)
+                socket.Options.Proxy = lease.Proxy;
+
+            ws = socket;
+            var cts = new CancellationTokenSource();
+            receiveCts = cts;
+            var receiveLoopStarted = false;
+
+            try
+            {
+                using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                connectTimeout.CancelAfter(TimeSpan.FromSeconds(25));
+                await socket.ConnectAsync(wsUri, connectTimeout.Token).ConfigureAwait(false);
+
+                stage = "write-msg1";
+                // 首帧 payload：protobuf field 1 (0a), length 32 (20), 32 字节随机 nonce
+                var nonce = NoiseXX.RandomBytes(32);
+                var msg1Payload = new byte[34];
+                msg1Payload[0] = 0x0a;
+                msg1Payload[1] = 0x20;
+                Array.Copy(nonce, 0, msg1Payload, 2, 32);
+
+                byte[] msg1;
+                lock (stateLock) { msg1 = noise!.WriteMessage1(msg1Payload); }
+                await socket.SendAsync(msg1, WebSocketMessageType.Binary, true, connectTimeout.Token).ConfigureAwait(false);
+
+                stage = "wait-msg2";
+                receiveLoopStarted = true;
+                _ = ReceiveLoopAsync(socket, cts);
+
+                using var hsTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                hsTimeout.CancelAfter(TimeSpan.FromSeconds(25));
+                await handshakeDone!.Task.WaitAsync(hsTimeout.Token).ConfigureAwait(false);
+                if (failure != null) throw failure;
+                ObjectDisposedException.ThrowIf(disposed, this);
+            }
+            catch (Exception ex)
+            {
+                Fail(ex);
+                await CloseConnectionOnlyAsync().ConfigureAwait(false);
+                if (!receiveLoopStarted)
+                {
+                    try { cts.Dispose(); } catch { }
+                }
+                throw;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            Fail(ex);
-            await CloseAsync().ConfigureAwait(false);
-            throw;
+            connectGate.Release();
         }
     }
 
-    private async Task ReceiveLoopAsync(ClientWebSocket socket, CancellationToken ct)
+    private async Task ReceiveLoopAsync(ClientWebSocket socket, CancellationTokenSource cts)
     {
+        var ct = cts.Token;
         var buffer = new byte[64 * 1024];
         using var messageBuf = new MemoryStream();
         try
@@ -287,6 +320,10 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         {
             if (ReferenceEquals(socket, ws))
                 Fail(ex);
+        }
+        finally
+        {
+            try { cts.Dispose(); } catch { }
         }
     }
 
@@ -658,15 +695,27 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
             await sendGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                var socket = ws ?? throw new IOException("Noise WebSocket 未连接");
-                if (failure != null) throw failure;
+                ClientWebSocket socket;
                 byte[] ctBytes;
                 lock (stateLock)
                 {
+                    socket = ws ?? throw new IOException("Noise WebSocket 未连接");
+                    if (failure != null) throw failure;
                     if (sendCs == null) throw new IOException("Noise send cipher not initialized");
                     ctBytes = sendCs.EncryptWithAd(Array.Empty<byte>(), frame);
                 }
-                await socket.SendAsync(ctBytes, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+                try
+                {
+                    await socket.SendAsync(ctBytes, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // sendCs 加密后发送失败/取消会导致 AEAD Nonce 与对端永久失步；仅当仍为当前活跃 socket 时作废会话
+                    if (ReferenceEquals(socket, ws))
+                        Fail(ex);
+                    try { socket.Abort(); } catch { }
+                    throw;
+                }
             }
             finally
             {
@@ -786,8 +835,8 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
     }
 
     public async Task<HttpResult> RequestOnOpenAsync(
-        string verb, string path, string? contentType, byte[]? body, CancellationToken ct = default)
-        => await RequestOnOpenWithHeadersAsync(verb, path, contentType, body, null, ct).ConfigureAwait(false);
+        string verb, string path, string? contentType, byte[]? body, CancellationToken ct = default, bool allowReconnect = true)
+        => await RequestOnOpenWithHeadersAsync(verb, path, contentType, body, null, ct, allowReconnect).ConfigureAwait(false);
 
     public async Task<HttpResult> RequestOnOpenWithHeadersAsync(
         string verb,
@@ -795,9 +844,16 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         string? contentType,
         byte[]? body,
         IReadOnlyList<(string Key, string Value)>? extraHeaders,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool allowReconnect = true)
     {
-        if (!IsConnected) await ConnectAsync(ct).ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (!IsConnected)
+        {
+            if (!allowReconnect)
+                return new HttpResult { Error = "Noise 会话已断开" };
+            await ConnectAsync(ct).ConfigureAwait(false);
+        }
         stage = "request:" + path;
         var p = new Pending();
         var streamId = await StartRequestAsync(verb, path, BuildBaseHeaders(contentType, extraHeaders), body, true, p, ct).ConfigureAwait(false);
@@ -888,11 +944,18 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         bool overwrite,
         bool optimisticForSend,
         JarvisFsClient.ProgressCallback? progressCallback,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool allowReconnect = true)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         if (string.IsNullOrWhiteSpace(localFilePath) || !File.Exists(localFilePath))
             return new HttpResult { Error = "文件不存在" };
-        if (!IsConnected) await ConnectAsync(ct).ConfigureAwait(false);
+        if (!IsConnected)
+        {
+            if (!allowReconnect)
+                return new HttpResult { Error = "Noise 会话已断开" };
+            await ConnectAsync(ct).ConfigureAwait(false);
+        }
         stage = "upload:" + apiPath;
 
         var info = new FileInfo(localFilePath);
@@ -954,11 +1017,18 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         string localFilePath,
         bool overwrite,
         JarvisFsClient.ProgressCallback? progressCallback,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool allowReconnect = true)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         if (string.IsNullOrWhiteSpace(localFilePath) || !File.Exists(localFilePath))
             return new HttpResult { Error = "文件不存在" };
-        if (!IsConnected) await ConnectAsync(ct).ConfigureAwait(false);
+        if (!IsConnected)
+        {
+            if (!allowReconnect)
+                return new HttpResult { Error = "Noise 会话已断开" };
+            await ConnectAsync(ct).ConfigureAwait(false);
+        }
         stage = "upload-fs-write";
 
         var info = new FileInfo(localFilePath);
@@ -982,7 +1052,7 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
                     append = false,
                     create_parent = true,
                 });
-                var wr = await RequestOnOpenAsync("POST", "/fs/write", "application/json", Encoding.UTF8.GetBytes(req), ct).ConfigureAwait(false);
+                var wr = await RequestOnOpenAsync("POST", "/fs/write", "application/json", Encoding.UTF8.GetBytes(req), ct, allowReconnect: allowReconnect).ConfigureAwait(false);
                 if (!wr.Ok) return wr;
                 progressCallback?.Invoke(0, 0);
             }
@@ -1007,7 +1077,7 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
                         append = idx > 0,
                         create_parent = idx == 0,
                     });
-                    var wr = await RequestOnOpenAsync("POST", "/fs/write", "application/json", Encoding.UTF8.GetBytes(req), ct).ConfigureAwait(false);
+                    var wr = await RequestOnOpenAsync("POST", "/fs/write", "application/json", Encoding.UTF8.GetBytes(req), ct, allowReconnect: allowReconnect).ConfigureAwait(false);
                     if (!wr.Ok) return wr;
                     sent += n;
                     idx++;
@@ -1023,7 +1093,7 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
                     destination = targetPath,
                     create_parent = true,
                 });
-                var rr = await RequestOnOpenAsync("POST", "/fs/rename", "application/json", Encoding.UTF8.GetBytes(renameReq), ct).ConfigureAwait(false);
+                var rr = await RequestOnOpenAsync("POST", "/fs/rename", "application/json", Encoding.UTF8.GetBytes(renameReq), ct, allowReconnect: allowReconnect).ConfigureAwait(false);
                 if (!rr.Ok) return rr;
             }
             return new HttpResult { Status = 200, BytesTransferred = fileSize };
@@ -1035,7 +1105,7 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
                 try
                 {
                     var delReq = JsonSerializer.Serialize(new { path = partPath, recursive = false });
-                    await RequestOnOpenAsync("POST", "/fs/delete", "application/json", Encoding.UTF8.GetBytes(delReq), CancellationToken.None).ConfigureAwait(false);
+                    await RequestOnOpenAsync("POST", "/fs/delete", "application/json", Encoding.UTF8.GetBytes(delReq), CancellationToken.None, allowReconnect: false).ConfigureAwait(false);
                 }
                 catch { }
             }
@@ -1062,15 +1132,75 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         sb.Append(value).Append("\r\n");
     }
 
-    public void Close()
+    private void WakeAllPendingOnClose(string reason)
+    {
+        handshakeDone?.TrySetException(new IOException(reason));
+        var endedCallbacks = new List<Action<string?>>();
+        foreach (var kv in pending.ToArray())
+        {
+            if (!pending.TryRemove(kv.Key, out var p)) continue;
+            HttpResult? res = null;
+            lock (p)
+            {
+                if (p.IsEventStream && !p.EventEnded)
+                {
+                    p.EventEnded = true;
+                    if (p.EventEndCallback != null) endedCallbacks.Add(p.EventEndCallback);
+                }
+                if (p.Result == null)
+                {
+                    res = new HttpResult { Status = p.Status, BytesTransferred = p.WrittenBytes, Error = reason };
+                    p.Result = res;
+                }
+            }
+            if (res != null) p.Done.TrySetResult(res);
+        }
+        foreach (var cb in endedCallbacks)
+        {
+            try { cb(reason); } catch { }
+        }
+    }
+
+    private async Task CloseConnectionOnlyAsync()
     {
         Interlocked.Increment(ref CloseCount);
         var socket = Interlocked.Exchange(ref ws, null);
         var cts = Interlocked.Exchange(ref receiveCts, null);
         if (cts != null)
         {
+            // 仅取消令牌，不在此同步 Dispose，避免并发 ReceiveLoopAsync 观察到 ObjectDisposedException（由 ReceiveLoopAsync finally 统一释放）
             try { cts.Cancel(); } catch { }
-            cts.Dispose();
+        }
+        if (socket != null)
+        {
+            try { socket.Abort(); } catch { }
+            try { socket.Dispose(); } catch { }
+        }
+        var lease = Interlocked.Exchange(ref proxyLease, null);
+        if (lease != null)
+        {
+            try { await lease.DisposeAsync().ConfigureAwait(false); } catch { }
+        }
+        lock (stateLock)
+        {
+            handshakeEstablished = false;
+            sendCs?.Dispose();
+            recvCs?.Dispose();
+            sendCs = null;
+            recvCs = null;
+        }
+        WakeAllPendingOnClose("Noise 连接已关闭");
+    }
+
+    public void Close()
+    {
+        disposed = true;
+        Interlocked.Increment(ref CloseCount);
+        var socket = Interlocked.Exchange(ref ws, null);
+        var cts = Interlocked.Exchange(ref receiveCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
         }
         if (socket != null)
         {
@@ -1093,36 +1223,13 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
             sendCs = null;
             recvCs = null;
         }
+        WakeAllPendingOnClose("Noise 连接已关闭");
     }
 
     public async Task CloseAsync()
     {
-        Interlocked.Increment(ref CloseCount);
-        var socket = Interlocked.Exchange(ref ws, null);
-        var cts = Interlocked.Exchange(ref receiveCts, null);
-        if (cts != null)
-        {
-            try { cts.Cancel(); } catch { }
-            cts.Dispose();
-        }
-        if (socket != null)
-        {
-            try { socket.Abort(); } catch { }
-            try { socket.Dispose(); } catch { }
-        }
-        var lease = Interlocked.Exchange(ref proxyLease, null);
-        if (lease != null)
-        {
-            try { await lease.DisposeAsync().ConfigureAwait(false); } catch { }
-        }
-        lock (stateLock)
-        {
-            handshakeEstablished = false;
-            sendCs?.Dispose();
-            recvCs?.Dispose();
-            sendCs = null;
-            recvCs = null;
-        }
+        disposed = true;
+        await CloseConnectionOnlyAsync().ConfigureAwait(false);
     }
 
     public void Dispose() => Close();

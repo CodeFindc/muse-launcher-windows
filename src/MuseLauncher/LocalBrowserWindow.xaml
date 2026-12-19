@@ -249,7 +249,7 @@
                             <ComboBox x:Name="ApprovalModeCombo" Style="{StaticResource LbCombo}" Width="210" Margin="4,0,12,0"
                                       SelectionChanged="OnApprovalModeChanged"/>
                             <CheckBox x:Name="CbAgentLoop" Content="自动监听 Muse 指令并连续执行（最多 20 步）"
-                                      IsChecked="True" Foreground="#C3C8D0" FontSize="11.5" VerticalAlignment="Center"
+                                      IsChecked="False" Foreground="#C3C8D0" FontSize="11.5" VerticalAlignment="Center"
                                       Checked="OnAgentLoopToggled" Unchecked="OnAgentLoopToggled"/>
                             <TextBlock x:Name="TvStepCounter" DockPanel.Dock="Right" Text="步数：0/20"
                                        Foreground="#8A9099" FontSize="11.5" VerticalAlignment="Center"/>
@@ -268,7 +268,7 @@
                                 Margin="8,0,0,0" Click="OnRunDebugCmdClick"/>
                         <ComboBox x:Name="DebugCmdCombo" Style="{StaticResource LbCombo}" Width="210"
                                   SelectionChanged="OnDebugCmdChanged"/>
-                        <TextBlock x:Name="LblDebugHint" Text="参数 JSON（支持全部 20 项 browser.* 动作）："
+                        <TextBlock x:Name="LblDebugHint" Text="参数 JSON（支持全部 21 项 browser.* 动作）："
                                    Foreground="#8A9099" FontSize="11.5" VerticalAlignment="Center" Margin="10,0,0,0"/>
                     </DockPanel>
                     <TextBox x:Name="EtDebugArgs" DockPanel.Dock="Top" Style="{StaticResource LbInput}"

@@ -117,7 +117,7 @@ public sealed class LoopbackProxyBridge : IAsyncDisposable
             ProxyHttpHead head;
             using (var deadline = Deadline(options.HeaderTimeout))
                 head = await ProxyHttpProtocol.ReadHeadAsync(stream, options.HeaderLimit, deadline.Token).ConfigureAwait(false);
-            if (!IsAuthorized(head))
+            if (options.RequireLocalAuth && !IsAuthorized(head))
             {
                 await SendErrorAsync(stream, 407, "Proxy Authentication Required", AuthenticationChallenge).ConfigureAwait(false);
                 return;

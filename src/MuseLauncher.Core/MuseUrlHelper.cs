@@ -5,10 +5,10 @@ namespace MuseLauncher.Core;
 /// </summary>
 public static class MuseUrlHelper
 {
-    /// <summary>是否属于 muse.ai 主站或子域页面（http / https）。</summary>
+    /// <summary>是否属于 muse.ai 主站或子域页面（仅允许 HTTPS，拒绝明文 http://muse.ai）。</summary>
     public static bool IsMusePage(string? url)
     {
-        var host = ExtractHttpHost(url);
+        var host = ExtractHttpsHost(url);
         return host != null && IsHostOrSubdomain(host, "muse.ai");
     }
 
@@ -39,11 +39,11 @@ public static class MuseUrlHelper
     }
 
     /// <summary>
-    /// WebView2 权限请求（麦克风 / 摄像头）可自动信任的 Muse 相关来源。
+    /// WebView2 权限请求（麦克风 / 摄像头）可自动信任的 Muse 相关来源（仅允许 HTTPS）。
     /// </summary>
     public static bool IsTrustedWebPermissionOrigin(string? origin)
     {
-        var host = ExtractHttpHost(origin);
+        var host = ExtractHttpsHost(origin);
         if (host == null) return false;
         return IsHostOrSubdomain(host, "muse.ai")
             || IsHostOrSubdomain(host, "meta.ai")
@@ -66,6 +66,15 @@ public static class MuseUrlHelper
     {
         var host = ExtractHttpHost(url);
         return host ?? (url?.Trim() ?? "");
+    }
+
+    internal static string? ExtractHttpsHost(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return null;
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return null;
+        var host = uri.Host.TrimEnd('.').ToLowerInvariant();
+        return string.IsNullOrEmpty(host) ? null : host;
     }
 
     internal static string? ExtractHttpHost(string? url)
