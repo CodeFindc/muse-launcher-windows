@@ -89,6 +89,7 @@ public sealed class AccountWebHost : IAsyncDisposable
     public event Action<AccountWebHost, string>? PoolEventReceived;
     public event Action<AccountWebHost, string>? MuseAvatarReceived;
     public event Action<AccountWebHost, string>? JarvisEventReceived;
+    public event Action<AccountWebHost, string>? LocalBrowserEventReceived;
     public event Action<AccountWebHost, string, IReadOnlyDictionary<string, string>>? JarvisNativeRequestObserved;
     public event Action<AccountWebHost, string>? DownloadCompleted;
     public event Action<AccountWebHost, bool, string?>? SharedFeedCompleted;
@@ -221,6 +222,8 @@ public sealed class AccountWebHost : IAsyncDisposable
                     MuseAvatarHelper.BuildEarlyBlobHookScript());
                 await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     JarvisSessionStore.BuildAutoCaptureScript());
+                await control.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                    LocalBrowserAgentProtocol.BuildMuseReplyObserverScript());
             }
             catch { }
             host.AttachEvents();
@@ -340,6 +343,48 @@ public sealed class AccountWebHost : IAsyncDisposable
         };
     }
 
+    internal async Task<bool> SetLocalBrowserObserverEnabledAsync(bool enabled)
+    {
+        if (disposing || Control.CoreWebView2 == null) return false;
+        var current = Control.CoreWebView2.Source ?? CurrentUrl;
+        if (!MuseUrlHelper.IsMusePage(current)) return false;
+        try
+        {
+            var flag = enabled ? "true" : "false";
+            var res = await Control.CoreWebView2.ExecuteScriptAsync(
+                $"try{{window.__museLocalBrowserObserver?window.__museLocalBrowserObserver.setEnabled({flag}):'missing'}}catch(e){{'err'}}");
+            return res.Contains(enabled ? "on" : "off", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    internal async Task<string> SendMuseChatMessageAsync(string text, bool autoSubmit)
+    {
+        if (disposing || Control.CoreWebView2 == null) return "disposed";
+        var current = Control.CoreWebView2.Source ?? CurrentUrl;
+        if (!MuseUrlHelper.IsMusePage(current)) return "wrong_host";
+        try
+        {
+            var raw = await Control.CoreWebView2.ExecuteScriptAsync(
+                LocalBrowserAgentProtocol.BuildSendChatMessageScript(text, autoSubmit));
+            var status = raw?.Trim('"') ?? "";
+            if (autoSubmit && status == "sent")
+            {
+                _ = Task.Delay(400).ContinueWith(_ =>
+                {
+                    if (disposing) return;
+                    Control.Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!disposing && Control.CoreWebView2 != null && MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source ?? ""))
+                            _ = Control.CoreWebView2.ExecuteScriptAsync("try{if(window.__museLocalBrowserObserver)window.__museLocalBrowserObserver.seedExisting();}catch(e){}");
+                    });
+                });
+            }
+            return status;
+        }
+        catch (Exception ex) { return "err:" + ex.Message; }
+    }
+
     private void AttachEvents()
     {
         var core = Core;
@@ -430,6 +475,11 @@ public sealed class AccountWebHost : IAsyncDisposable
             if (raw.Contains("\"__museJarvis\"", StringComparison.Ordinal))
             {
                 JarvisEventReceived?.Invoke(this, raw);
+                return;
+            }
+            if (raw.Contains("\"__museLocalBrowser\"", StringComparison.Ordinal))
+            {
+                LocalBrowserEventReceived?.Invoke(this, raw);
                 return;
             }
             if (taskBoardEnabled)

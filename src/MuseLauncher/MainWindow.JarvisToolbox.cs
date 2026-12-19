@@ -15,6 +15,7 @@ public partial class MainWindow
 {
     private JarvisSessionStore jarvisStore = null!;
     private ToolboxStore toolboxStore = null!;
+    private LocalBrowserWindow? localBrowserWindow;
     private bool nativeUploadInFlight;
     private DispatcherTimer? railLongPressTimer;
     private long railLongPressAccountId = -1;
@@ -296,6 +297,65 @@ public partial class MainWindow
             return;
         }
         OpenAccountToolbox(current);
+    }
+
+    private void OnRailLocalBrowserClick(object sender, RoutedEventArgs e) => OpenLocalBrowserCompanion();
+
+    private void OpenLocalBrowserCompanion()
+    {
+        if (closing) return;
+        if (localBrowserWindow != null)
+        {
+            try
+            {
+                if (localBrowserWindow.WindowState == WindowState.Minimized)
+                    localBrowserWindow.WindowState = WindowState.Normal;
+                localBrowserWindow.SyncActiveAccountHeader();
+                localBrowserWindow.Activate();
+                return;
+            }
+            catch
+            {
+                localBrowserWindow = null;
+            }
+        }
+
+        var bridge = new LocalBrowserWindow.HostBridge
+        {
+            GetCurrentAccount = () => store.FindById(store.GetCurrentId()),
+            GetActiveWebHost = () =>
+            {
+                var cur = store.GetCurrentId();
+                return cur > 0 && sessions.Snapshot().TryGetValue(cur, out var h) && !h.IsDisposed ? h : null;
+            },
+            Toast = Toast,
+        };
+        var win = new LocalBrowserWindow(bridge, palette) { Owner = this };
+        win.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(localBrowserWindow, win))
+                localBrowserWindow = null;
+        };
+        localBrowserWindow = win;
+        win.SyncActiveAccountHeader();
+        win.Show();
+    }
+
+    private void OnHostLocalBrowserEvent(AccountWebHost host, string rawJson)
+    {
+        if (closing || localBrowserWindow == null || string.IsNullOrWhiteSpace(rawJson)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(rawJson);
+            var root = doc.RootElement;
+            var fn = root.TryGetProperty("fn", out var fnEl) && fnEl.ValueKind == JsonValueKind.String
+                ? (fnEl.GetString() ?? "") : "";
+            if (fn == "actionProposal" && root.TryGetProperty("json", out var jEl) && jEl.ValueKind == JsonValueKind.String)
+            {
+                localBrowserWindow.HandleMuseActionProposal(host.AccountId, jEl.GetString() ?? "");
+            }
+        }
+        catch { }
     }
 
     /// <summary>同步安卓长按左侧账号头像打开工具箱手势（同时完整保留短按切号与右键菜单）。</summary>

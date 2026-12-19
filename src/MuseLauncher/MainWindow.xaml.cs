@@ -291,6 +291,7 @@ public partial class MainWindow : Window
         IconDrawerTheme.Text = isDarkTheme ? "\uE706" : "\uE708";
         IconRailExpand.Foreground = palette.SecondaryText;
         IconRailTasks.Foreground = palette.SecondaryText;
+        IconRailLocalBrowser.Foreground = palette.SecondaryText;
         IconRailToolbox.Foreground = palette.SecondaryText;
         IconRailTheme.Foreground = palette.SecondaryText;
         IconFullscreen.Foreground = palette.SecondaryText;
@@ -1112,6 +1113,7 @@ public partial class MainWindow : Window
             host.PoolEventReceived += OnHostPoolEvent;
             host.MuseAvatarReceived += OnMuseAvatarReceived;
             host.JarvisEventReceived += OnHostJarvisEvent;
+            host.LocalBrowserEventReceived += OnHostLocalBrowserEvent;
             host.JarvisNativeRequestObserved += OnHostJarvisNativeRequest;
             host.DownloadCompleted += OnAccountDownloadCompleted;
             host.SharedFeedCompleted += OnAccountSharedFeedCompleted;
@@ -1266,6 +1268,7 @@ public partial class MainWindow : Window
         RenderSharedSpace();
         RefreshMergedPoolBar();
         RefreshVisibleState();
+        localBrowserWindow?.SyncActiveAccountHeader();
         _ = HideSplashAfterDelayAsync(id, version, SplashTimeoutMs);
         try
         {
@@ -1719,6 +1722,10 @@ public partial class MainWindow : Window
         var toolbox = new MenuItem { Header = "🧰 打开工具箱（浏览器/记事本/提示词/交接）" };
         toolbox.Click += (_, _) => OpenAccountToolbox(account);
         menu.Items.Add(toolbox);
+
+        var localBrowser = new MenuItem { Header = "🌐 本地浏览器接管 (Chrome / Edge 联动)" };
+        localBrowser.Click += (_, _) => OpenLocalBrowserCompanion();
+        menu.Items.Add(localBrowser);
 
         var files = new MenuItem { Header = "📁 系统文件管理 (Jarvis)" };
         files.Click += (_, _) => OpenFileManagerForAccount(account);

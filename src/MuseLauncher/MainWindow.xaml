@@ -149,6 +149,10 @@
                     </Grid>
 
                     <StackPanel DockPanel.Dock="Bottom" Margin="0,0,0,8">
+                        <Button x:Name="BtnRailLocalBrowser" Style="{StaticResource IconButton}"
+                                ToolTip="本地浏览器接管（Chrome / Edge 联动，仿 Muse 插件）" Click="OnRailLocalBrowserClick">
+                            <TextBlock x:Name="IconRailLocalBrowser" Text="&#xE774;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>
+                        </Button>
                         <Button x:Name="BtnRailToolbox" Style="{StaticResource IconButton}"
                                 ToolTip="多账号工具箱（也可右键或长按头像打开）" Click="OnRailToolboxClick">
                             <TextBlock x:Name="IconRailToolbox" Text="&#xE90F;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>
