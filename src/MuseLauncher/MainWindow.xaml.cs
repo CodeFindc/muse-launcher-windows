@@ -291,6 +291,7 @@ public partial class MainWindow : Window
         IconDrawerTheme.Text = isDarkTheme ? "\uE706" : "\uE708";
         IconRailExpand.Foreground = palette.SecondaryText;
         IconRailTasks.Foreground = palette.SecondaryText;
+        IconRailLocalFiles.Foreground = palette.SecondaryText;
         IconRailLocalBrowser.Foreground = palette.SecondaryText;
         IconRailToolbox.Foreground = palette.SecondaryText;
         IconRailTheme.Foreground = palette.SecondaryText;
@@ -1269,6 +1270,7 @@ public partial class MainWindow : Window
         RefreshMergedPoolBar();
         RefreshVisibleState();
         localBrowserWindow?.SyncActiveAccountHeader();
+        OnActiveAccountChangedForFilesNode(id);
         _ = HideSplashAfterDelayAsync(id, version, SplashTimeoutMs);
         try
         {
@@ -1485,6 +1487,7 @@ public partial class MainWindow : Window
         closing = true;
         idleSuspendTimer.Stop();
         lifetime.Cancel();
+        StopLocalFilesNodeOnClose();
         transition?.Cancel();
         viewState.Close();
         toastTimer.Stop();
@@ -1726,6 +1729,10 @@ public partial class MainWindow : Window
         var localBrowser = new MenuItem { Header = "🌐 本地浏览器接管 (Chrome / Edge 联动)" };
         localBrowser.Click += (_, _) => OpenLocalBrowserCompanion();
         menu.Items.Add(localBrowser);
+
+        var localFiles = new MenuItem { Header = "📂 本地文件节点 (Muse 6.20 原生协议)" };
+        localFiles.Click += (_, _) => OpenLocalFilesNodeWindow();
+        menu.Items.Add(localFiles);
 
         var files = new MenuItem { Header = "📁 系统文件管理 (Jarvis)" };
         files.Click += (_, _) => OpenFileManagerForAccount(account);

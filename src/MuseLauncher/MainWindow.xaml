@@ -149,6 +149,10 @@
                     </Grid>
 
                     <StackPanel DockPanel.Dock="Bottom" Margin="0,0,0,8">
+                        <Button x:Name="BtnRailLocalFiles" Style="{StaticResource IconButton}"
+                                ToolTip="本地文件节点（Muse 6.20 原生 files.* 协议）" Click="OnRailLocalFilesClick">
+                            <TextBlock x:Name="IconRailLocalFiles" Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>
+                        </Button>
                         <Button x:Name="BtnRailLocalBrowser" Style="{StaticResource IconButton}"
                                 ToolTip="本地浏览器接管（Chrome / Edge 联动，仿 Muse 插件）" Click="OnRailLocalBrowserClick">
                             <TextBlock x:Name="IconRailLocalBrowser" Text="&#xE774;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>

@@ -18,7 +18,10 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
     private const int BodyChunkBytes = 48 * 1024;
     private const int FsWriteChunkBytes = 512 * 1024;
     private const int ServiceDaemon = 0;
-    private const string AppId = "hatch-web";
+    private const string DefaultAppId = "hatch-web";
+    private const string DefaultAppVersion = "2";
+    public const string OfficialNodeAppId = "1831149514895559";
+    public const string OfficialNodeAppVersion = "6.20.0.0";
 
     private const long AssemblyTtlMs = 60_000L;
     private const int MaxAssemblies = 64;
@@ -47,19 +50,33 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         public readonly MemoryStream Body = new();
         public readonly Stream? StreamOut;
         public readonly JarvisFsClient.ProgressCallback? ProgressCallback;
+        public readonly Action<byte[]>? EventChunkCallback;
+        public readonly Action<string?>? EventEndCallback;
+        public bool IsEventStream => EventChunkCallback != null;
+        public bool EventEnded;
         public long ExpectedTotal;
         public long WrittenBytes;
         public long LastActivityAt = Environment.TickCount64;
         public bool GotResponse;
         public int Status;
 
-        public Pending() : this(null, -1L, null) { }
+        public Pending() : this(null, -1L, null, null, null) { }
 
         public Pending(Stream? streamOut, long expectedTotal, JarvisFsClient.ProgressCallback? progressCallback)
+            : this(streamOut, expectedTotal, progressCallback, null, null) { }
+
+        public Pending(
+            Stream? streamOut,
+            long expectedTotal,
+            JarvisFsClient.ProgressCallback? progressCallback,
+            Action<byte[]>? eventChunkCallback,
+            Action<string?>? eventEndCallback)
         {
             StreamOut = streamOut;
             ExpectedTotal = expectedTotal;
             ProgressCallback = progressCallback;
+            EventChunkCallback = eventChunkCallback;
+            EventEndCallback = eventEndCallback;
         }
     }
 
@@ -79,6 +96,8 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
     private readonly string rawProxy;
     private readonly string acceptLanguage;
     private readonly int timeoutMs;
+    private readonly string appId;
+    private readonly string appVersion;
 
     private readonly object stateLock = new();
     private readonly SemaphoreSlim sendGate = new(1, 1);
@@ -108,7 +127,9 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         string? userAgent,
         string? rawProxy = null,
         string? acceptLanguage = null,
-        int timeoutMs = 120_000)
+        int timeoutMs = 120_000,
+        string? appId = null,
+        string? appVersion = null)
     {
         this.edgeBaseUrl = string.IsNullOrWhiteSpace(edgeBaseUrl)
             ? "https://hatch.metaaivm.com/" : edgeBaseUrl.Trim();
@@ -119,6 +140,8 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         this.rawProxy = (rawProxy ?? "").Trim();
         this.acceptLanguage = string.IsNullOrWhiteSpace(acceptLanguage) ? "zh-CN,zh;q=0.9,en;q=0.8" : acceptLanguage.Trim();
         this.timeoutMs = timeoutMs;
+        this.appId = string.IsNullOrWhiteSpace(appId) ? DefaultAppId : appId.Trim();
+        this.appVersion = string.IsNullOrWhiteSpace(appVersion) ? DefaultAppVersion : appVersion.Trim();
     }
 
     public string ProxyMode => proxyMode;
@@ -153,8 +176,8 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         sb.Append("&auth_token=").Append(Uri.EscapeDataString(jwt));
         if (!string.IsNullOrEmpty(notaryToken))
             sb.Append("&notary_token=").Append(Uri.EscapeDataString(notaryToken));
-        sb.Append("&app_id=").Append(Uri.EscapeDataString(AppId));
-        sb.Append("&app_version=2");
+        sb.Append("&app_id=").Append(Uri.EscapeDataString(appId));
+        sb.Append("&app_version=").Append(Uri.EscapeDataString(appVersion));
         sb.Append("&request_id=").Append(Uri.EscapeDataString(Guid.NewGuid().ToString()));
         return new Uri(sb.ToString(), UriKind.Absolute);
     }
@@ -361,38 +384,145 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         var sf = Proto.ReadServiceFrame(sr.Payload);
         if (!pending.TryGetValue(sf.StreamId, out var p)) return;
 
+        byte[]? eventChunkToDeliver = null;
+        string? eventEndReason = null;
+        Action<byte[]>? chunkCb = null;
+        Action<string?>? endCb = null;
+
         lock (p)
         {
-            if (p.Result != null) return;
-            if (sf.Response != null)
+            if (p.IsEventStream)
             {
-                var ar = Proto.ReadApplicationResponse(sf.Response);
-                p.GotResponse = true;
-                p.Status = ar.Status;
-                p.LastActivityAt = Environment.TickCount64;
-                if (ar.ContentLength > 0) p.ExpectedTotal = ar.ContentLength;
-                if (!AppendResponseBytesLocked(p, ar.Body)) return;
-                if (ar.EndBody) FinishPendingSuccessLocked(p);
-            }
-            else if (sf.BodyChunk != null)
-            {
-                var bc = Proto.ReadBodyChunk(sf.BodyChunk);
-                p.LastActivityAt = Environment.TickCount64;
-                if (!AppendResponseBytesLocked(p, bc.Data)) return;
-                if (bc.EndBody) FinishPendingSuccessLocked(p);
-            }
-            else if (sf.Reset != null)
-            {
-                var rd = Proto.ReadReset(sf.Reset);
-                var r = new HttpResult
+                if (p.EventEnded) return;
+                if (sf.Response != null)
                 {
-                    StreamReset = true,
-                    ResetCode = rd.Code,
-                    Error = "Noise stream reset code=" + rd.Code + (string.IsNullOrEmpty(rd.Reason) ? "" : (" reason=" + rd.Reason)),
-                };
-                p.Result = r;
-                p.Done.TrySetResult(r);
+                    var ar = Proto.ReadApplicationResponse(sf.Response);
+                    p.GotResponse = true;
+                    p.Status = ar.Status;
+                    p.LastActivityAt = Environment.TickCount64;
+                    if (ar.Status >= 200 && ar.Status < 300)
+                    {
+                        var openRes = new HttpResult { Status = ar.Status };
+                        p.Result ??= openRes;
+                        p.Done.TrySetResult(openRes);
+                        if (ar.Body != null && ar.Body.Length > 0)
+                        {
+                            eventChunkToDeliver = ar.Body;
+                            chunkCb = p.EventChunkCallback;
+                        }
+                        if (ar.EndBody)
+                        {
+                            p.EventEnded = true;
+                            pending.TryRemove(sf.StreamId, out _);
+                            eventEndReason = "eof";
+                            endCb = p.EventEndCallback;
+                        }
+                    }
+                    else
+                    {
+                        if (ar.Body != null && ar.Body.Length > 0) p.Body.Write(ar.Body, 0, ar.Body.Length);
+                        if (ar.EndBody)
+                        {
+                            p.EventEnded = true;
+                            pending.TryRemove(sf.StreamId, out _);
+                            FinishPendingSuccessLocked(p);
+                            eventEndReason = "http_" + ar.Status;
+                            endCb = p.EventEndCallback;
+                        }
+                    }
+                }
+                else if (sf.BodyChunk != null)
+                {
+                    var bc = Proto.ReadBodyChunk(sf.BodyChunk);
+                    p.LastActivityAt = Environment.TickCount64;
+                    if (p.Status >= 200 && p.Status < 300)
+                    {
+                        if (bc.Data != null && bc.Data.Length > 0)
+                        {
+                            eventChunkToDeliver = bc.Data;
+                            chunkCb = p.EventChunkCallback;
+                        }
+                        if (bc.EndBody)
+                        {
+                            p.EventEnded = true;
+                            pending.TryRemove(sf.StreamId, out _);
+                            eventEndReason = "eof";
+                            endCb = p.EventEndCallback;
+                        }
+                    }
+                    else
+                    {
+                        if (bc.Data != null && bc.Data.Length > 0) p.Body.Write(bc.Data, 0, bc.Data.Length);
+                        if (bc.EndBody)
+                        {
+                            p.EventEnded = true;
+                            pending.TryRemove(sf.StreamId, out _);
+                            FinishPendingSuccessLocked(p);
+                            eventEndReason = "http_" + p.Status;
+                            endCb = p.EventEndCallback;
+                        }
+                    }
+                }
+                else if (sf.Reset != null)
+                {
+                    var rd = Proto.ReadReset(sf.Reset);
+                    p.EventEnded = true;
+                    pending.TryRemove(sf.StreamId, out _);
+                    var r = new HttpResult
+                    {
+                        StreamReset = true,
+                        ResetCode = rd.Code,
+                        Error = "Noise stream reset code=" + rd.Code + (string.IsNullOrEmpty(rd.Reason) ? "" : (" reason=" + rd.Reason)),
+                    };
+                    p.Result ??= r;
+                    p.Done.TrySetResult(r);
+                    eventEndReason = r.Error;
+                    endCb = p.EventEndCallback;
+                }
             }
+            else
+            {
+                if (p.Result != null) return;
+                if (sf.Response != null)
+                {
+                    var ar = Proto.ReadApplicationResponse(sf.Response);
+                    p.GotResponse = true;
+                    p.Status = ar.Status;
+                    p.LastActivityAt = Environment.TickCount64;
+                    if (ar.ContentLength > 0) p.ExpectedTotal = ar.ContentLength;
+                    if (!AppendResponseBytesLocked(p, ar.Body)) return;
+                    if (ar.EndBody) FinishPendingSuccessLocked(p);
+                }
+                else if (sf.BodyChunk != null)
+                {
+                    var bc = Proto.ReadBodyChunk(sf.BodyChunk);
+                    p.LastActivityAt = Environment.TickCount64;
+                    if (!AppendResponseBytesLocked(p, bc.Data)) return;
+                    if (bc.EndBody) FinishPendingSuccessLocked(p);
+                }
+                else if (sf.Reset != null)
+                {
+                    var rd = Proto.ReadReset(sf.Reset);
+                    var r = new HttpResult
+                    {
+                        StreamReset = true,
+                        ResetCode = rd.Code,
+                        Error = "Noise stream reset code=" + rd.Code + (string.IsNullOrEmpty(rd.Reason) ? "" : (" reason=" + rd.Reason)),
+                    };
+                    p.Result = r;
+                    p.Done.TrySetResult(r);
+                }
+            }
+        }
+
+        // 在锁外派发事件流回调，杜绝回调重入同一连接时发生死锁
+        if (eventChunkToDeliver != null && chunkCb != null)
+        {
+            try { chunkCb(eventChunkToDeliver); } catch { }
+        }
+        if (eventEndReason != null && endCb != null)
+        {
+            try { endCb(eventEndReason); } catch { }
         }
     }
 
@@ -467,21 +597,41 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
     {
         failure ??= ex;
         handshakeDone?.TrySetException(ex);
-        foreach (var p in pending.Values)
+        var endedCallbacks = new List<(Action<string?> Cb, string Reason)>();
+        foreach (var kv in pending.ToArray())
         {
-            HttpResult res;
+            var p = kv.Value;
+            HttpResult? res = null;
             lock (p)
             {
-                if (p.Result != null) continue;
-                res = new HttpResult
+                if (p.IsEventStream && !p.EventEnded)
                 {
-                    Status = p.Status,
-                    BytesTransferred = p.WrittenBytes,
-                    Error = $"Noise 通道失败 [{stage} proxy={proxyMode}] {ex.GetType().Name}: {ex.Message}",
-                };
-                p.Result = res;
+                    p.EventEnded = true;
+                    pending.TryRemove(kv.Key, out _);
+                    var reason = $"Noise 通道断开 [{stage} proxy={proxyMode}] {ex.GetType().Name}: {ex.Message}";
+                    if (p.EventEndCallback != null) endedCallbacks.Add((p.EventEndCallback, reason));
+                    if (p.Result == null)
+                    {
+                        res = new HttpResult { Status = p.Status, Error = reason };
+                        p.Result = res;
+                    }
+                }
+                else if (p.Result == null)
+                {
+                    res = new HttpResult
+                    {
+                        Status = p.Status,
+                        BytesTransferred = p.WrittenBytes,
+                        Error = $"Noise 通道失败 [{stage} proxy={proxyMode}] {ex.GetType().Name}: {ex.Message}",
+                    };
+                    p.Result = res;
+                }
             }
-            p.Done.TrySetResult(res);
+            if (res != null) p.Done.TrySetResult(res);
+        }
+        foreach (var (cb, reason) in endedCallbacks)
+        {
+            try { cb(reason); } catch { }
         }
     }
 
@@ -616,26 +766,96 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
         }
     }
 
-    private List<(string Key, string Value)> BuildBaseHeaders(string? contentType)
+    private List<(string Key, string Value)> BuildBaseHeaders(
+        string? contentType,
+        IReadOnlyList<(string Key, string Value)>? extraHeaders = null)
     {
         var headers = new List<(string, string)>();
         if (!string.IsNullOrEmpty(contentType))
             headers.Add(("Content-Type", contentType));
         headers.Add(("x-request-id", Guid.NewGuid().ToString()));
-        headers.Add(("x-app-id", AppId));
+        headers.Add(("x-app-id", appId));
         headers.Add(("Accept-Language", acceptLanguage));
         headers.Add(("Accept", "application/json, */*"));
+        if (extraHeaders != null)
+        {
+            foreach (var h in extraHeaders)
+                headers.Add(h);
+        }
         return headers;
     }
 
     public async Task<HttpResult> RequestOnOpenAsync(
         string verb, string path, string? contentType, byte[]? body, CancellationToken ct = default)
+        => await RequestOnOpenWithHeadersAsync(verb, path, contentType, body, null, ct).ConfigureAwait(false);
+
+    public async Task<HttpResult> RequestOnOpenWithHeadersAsync(
+        string verb,
+        string path,
+        string? contentType,
+        byte[]? body,
+        IReadOnlyList<(string Key, string Value)>? extraHeaders,
+        CancellationToken ct = default)
     {
         if (!IsConnected) await ConnectAsync(ct).ConfigureAwait(false);
         stage = "request:" + path;
         var p = new Pending();
-        var streamId = await StartRequestAsync(verb, path, BuildBaseHeaders(contentType), body, true, p, ct).ConfigureAwait(false);
+        var streamId = await StartRequestAsync(verb, path, BuildBaseHeaders(contentType, extraHeaders), body, true, p, ct).ConfigureAwait(false);
         return await AwaitPendingAsync(p, streamId, timeoutMs, timeoutMs, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 订阅长连接事件流（对应官方 GatewayRpc.SubscribeAsync("/chat/subscribe")）：
+    /// 收到 2xx ResponseHead 后立即返回 streamId，后续 BodyChunk 持续回调 onChunk，流关闭或断开时触发 onEnded。
+    /// </summary>
+    public async Task<(HttpResult Result, long StreamId)> SubscribeStreamAsync(
+        string path,
+        byte[]? body,
+        Action<byte[]> onChunk,
+        Action<string?> onEnded,
+        int openTimeoutMs = 20_000,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(onChunk);
+        ArgumentNullException.ThrowIfNull(onEnded);
+        if (!IsConnected) await ConnectAsync(ct).ConfigureAwait(false);
+        stage = "subscribe:" + path;
+        var p = new Pending(null, -1L, null, onChunk, onEnded);
+        var streamId = await StartRequestAsync("POST", path, BuildBaseHeaders("application/json"), body ?? Encoding.UTF8.GetBytes("{}"), true, p, ct).ConfigureAwait(false);
+        try
+        {
+            using var openCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            openCts.CancelAfter(Math.Max(3_000, openTimeoutMs));
+            var res = await p.Done.Task.WaitAsync(openCts.Token).ConfigureAwait(false);
+            if (!res.Ok)
+                pending.TryRemove(streamId, out _);
+            return (res, streamId);
+        }
+        catch (OperationCanceledException)
+        {
+            pending.TryRemove(streamId, out _);
+            var err = new HttpResult { Error = ct.IsCancellationRequested ? "订阅已取消" : "订阅打开超时" };
+            return (err, streamId);
+        }
+    }
+
+    public async Task UnsubscribeStreamAsync(long streamId, CancellationToken ct = default)
+    {
+        if (streamId <= 0) return;
+        if (pending.TryRemove(streamId, out var p))
+        {
+            lock (p) { p.EventEnded = true; }
+        }
+        if (IsConnected)
+        {
+            try
+            {
+                var reset = Proto.WriteReset(0, "client_unsubscribe");
+                var sf = Proto.WriteServiceFrameReset(streamId, reset);
+                await SendServiceFrameAsync(sf, ct).ConfigureAwait(false);
+            }
+            catch { }
+        }
     }
 
     public async Task<HttpResult> DownloadToStreamOnOpenAsync(
@@ -1191,6 +1411,14 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
             return b;
         }
 
+        public static byte[] WriteReset(int code, string? reason)
+        {
+            var w = new Writer();
+            w.VarintField(1, code);
+            if (!string.IsNullOrEmpty(reason)) w.String(2, reason);
+            return w.ToArray();
+        }
+
         public static ResetData ReadReset(byte[] data)
         {
             var rd = new ResetData();
@@ -1220,6 +1448,14 @@ public sealed class NativeNoiseClient : IAsyncDisposable, IDisposable
             var w = new Writer();
             w.VarintField(1, streamId);
             w.Bytes(4, bodyChunk);
+            return w.ToArray();
+        }
+
+        public static byte[] WriteServiceFrameReset(long streamId, byte[] reset)
+        {
+            var w = new Writer();
+            w.VarintField(1, streamId);
+            w.Bytes(5, reset);
             return w.ToArray();
         }
 

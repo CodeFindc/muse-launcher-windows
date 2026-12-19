@@ -1,0 +1,246 @@
+<Window x:Class="MuseLauncher.LocalFilesNodeWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="本地文件节点 — Muse 6.20 原生协议"
+        Width="860" Height="690" MinWidth="700" MinHeight="560"
+        WindowStartupLocation="CenterOwner"
+        Background="#0F1114" Foreground="#F3F4F6">
+    <Window.Resources>
+        <SolidColorBrush x:Key="LfComboPopupBg" Color="#1A1D24"/>
+        <SolidColorBrush x:Key="LfComboHoverBg" Color="#2A303C"/>
+        <SolidColorBrush x:Key="LfComboText" Color="#F3F4F6"/>
+
+        <Style x:Key="LfBtn" TargetType="Button">
+            <Setter Property="Foreground" Value="#F3F4F6"/>
+            <Setter Property="Background" Value="#252A34"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="LfTabBtn" TargetType="Button" BasedOn="{StaticResource LfBtn}">
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="Margin" Value="0,0,6,0"/>
+        </Style>
+
+        <Style x:Key="LfCombo" TargetType="ComboBox">
+            <Setter Property="Foreground" Value="{DynamicResource LfComboText}"/>
+            <Setter Property="Background" Value="#121419"/>
+            <Setter Property="BorderBrush" Value="#2A2F3A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Foreground" Value="{DynamicResource LfComboText}"/>
+                        <Setter Property="Background" Value="{DynamicResource LfComboPopupBg}"/>
+                        <Setter Property="Padding" Value="10,6"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ComboBoxItem">
+                                    <Border x:Name="bd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsHighlighted" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource LfComboHoverBg}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource LfComboHoverBg}"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <DockPanel Margin="16">
+        <!-- 顶部标题与连接控制 -->
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Border x:Name="StatusPill" CornerRadius="12" Padding="10,4" Margin="0,0,8,0" Background="#1D222B">
+                    <TextBlock x:Name="TvStatusBadge" Text="○ 未连接" FontSize="12" FontWeight="SemiBold" Foreground="#9CA3AF"/>
+                </Border>
+                <Button x:Name="BtnConnectToggle" Style="{StaticResource LfBtn}" Background="#3D7FFF" Foreground="White"
+                        Content="▶ 连接并注册 13 项文件工具" Click="OnConnectToggleClick"/>
+            </StackPanel>
+            <StackPanel>
+                <TextBlock x:Name="TvTitle" Text="本地文件节点（Muse 6.20 原生协议）" FontSize="17" FontWeight="Bold"/>
+                <TextBlock x:Name="TvSubtitle" Text="通过 Noise XX 加密隧道向当前账号 Muse VM 注册原生 files.* 能力，无需插件与提示词注入"
+                           FontSize="12" Foreground="#9CA3AF" Margin="0,2,0,0"/>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- 待人工审批通知条 -->
+        <Border x:Name="ApprovalBanner" DockPanel.Dock="Top" Visibility="Collapsed"
+                Background="#2A1E0A" BorderBrush="#F59E0B" BorderThickness="1.5" CornerRadius="10"
+                Padding="12,10" Margin="0,0,0,10">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                    <Button x:Name="BtnApproveOnce" Style="{StaticResource LfBtn}" Background="#22A849" Foreground="White"
+                            Content="✓ 允许本次" Margin="0,0,6,0" Click="OnApproveOnceClick"/>
+                    <Button x:Name="BtnApproveTask" Style="{StaticResource LfBtn}" Background="#2563EB" Foreground="White"
+                            Content="⚡ 本次任务放行(5分钟)" Margin="0,0,6,0" Click="OnApproveTaskClick"/>
+                    <Button x:Name="BtnDenyAction" Style="{StaticResource LfBtn}" Background="#DC2626" Foreground="White"
+                            Content="✕ 拒绝" Click="OnDenyActionClick"/>
+                </StackPanel>
+                <StackPanel>
+                    <TextBlock x:Name="TvApprovalTitle" Text="待审批本地文件操作" FontSize="13.5" FontWeight="Bold" Foreground="#FCD34D"/>
+                    <TextBlock x:Name="TvApprovalDetail" Text="" FontSize="12" Foreground="#FDE68A" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- 选项卡 -->
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
+            <Button x:Name="TabPolicy" Style="{StaticResource LfTabBtn}" Content="🛡️ 权限与目录范围" Click="OnTabPolicyClick"/>
+            <Button x:Name="TabTester" Style="{StaticResource LfTabBtn}" Content="🧪 13 项指令本地自检台" Click="OnTabTesterClick"/>
+            <Button x:Name="TabAudit" Style="{StaticResource LfTabBtn}" Content="📋 透明审计日志 (0)" Click="OnTabAuditClick"/>
+        </StackPanel>
+
+        <!-- 底部状态栏 -->
+        <Border DockPanel.Dock="Bottom" Margin="0,10,0,0" Padding="2,4">
+            <DockPanel LastChildFill="True">
+                <Button x:Name="BtnRevokeTaskGrant" DockPanel.Dock="Right" Style="{StaticResource LfBtn}"
+                        Padding="8,3" FontSize="11.5" Visibility="Collapsed"
+                        Content="撤销本次任务放行" Click="OnRevokeTaskGrantClick"/>
+                <TextBlock x:Name="TvFooter" Text="就绪：打开 muse.ai 对话页捕获 VM 凭据后，点击右上角「连接并注册」即可让 Muse AI 直接读写授权目录。"
+                           FontSize="12" Foreground="#9CA3AF" TextWrapping="Wrap" VerticalAlignment="Center"/>
+            </DockPanel>
+        </Border>
+
+        <!-- 内容区 -->
+        <Grid>
+            <!-- Tab 0: 权限与目录范围 -->
+            <ScrollViewer x:Name="PanePolicy" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <Border x:Name="CardPolicy" CornerRadius="10" Padding="14" Margin="0,0,0,10" Background="#161920" BorderBrush="#262B36" BorderThickness="1">
+                        <StackPanel>
+                            <TextBlock x:Name="LblPolicyHeader" Text="访问范围与审批策略" FontSize="13.5" FontWeight="Bold" Margin="0,0,0,10"/>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="120"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="LblScopeMode" Text="默认访问范围：" FontSize="12.5" VerticalAlignment="Center" Foreground="#9CA3AF"/>
+                                <ComboBox x:Name="ScopeModeCombo" Grid.Column="1" Style="{StaticResource LfCombo}" SelectionChanged="OnConfigChanged"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="120"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="LblApprovalMode" Text="操作审批策略：" FontSize="12.5" VerticalAlignment="Center" Foreground="#9CA3AF"/>
+                                <ComboBox x:Name="ApprovalModeCombo" Grid.Column="1" Style="{StaticResource LfCombo}" SelectionChanged="OnConfigChanged"/>
+                            </Grid>
+
+                            <CheckBox x:Name="CbAutoConnect" Content="捕获到当前账号 VM 凭据后自动连接并注册本地文件节点"
+                                      FontSize="12.5" Foreground="#D1D5DB" Margin="0,4,0,4" Checked="OnConfigChanged" Unchecked="OnConfigChanged"/>
+                            <CheckBox x:Name="CbConfirmDelete" Content="即使在全自动模式下，永久删除 (files.delete) 仍需二次确认"
+                                      FontSize="12.5" Foreground="#D1D5DB" Margin="0,2,0,0" Checked="OnConfigChanged" Unchecked="OnConfigChanged"/>
+
+                            <TextBlock x:Name="TvSafetyHint" Margin="0,8,0,0" FontSize="11.5" Foreground="#9CA3AF" TextWrapping="Wrap"
+                                       Text="内置官方安全黑名单（始终强制生效）：自动拦截 .ssh / .aws / .gnupg / .kube / .docker / .env / 浏览器登录数据与 Cookie / Windows 系统目录 / 启动项 / Muse 自身数据目录，并拒绝从 VM 下载可执行程序 (.exe/.bat/.ps1 等)。"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- 额外授权目录 -->
+                        <Border x:Name="CardAllowed" Grid.Column="0" CornerRadius="10" Padding="12" Background="#161920" BorderBrush="#262B36" BorderThickness="1">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <Button x:Name="BtnAddAllowed" DockPanel.Dock="Right" Style="{StaticResource LfBtn}"
+                                            Padding="10,4" FontSize="11.5" Content="+ 添加目录" Click="OnAddAllowedClick"/>
+                                    <TextBlock x:Name="LblAllowed" Text="授权目录（白名单 / 额外目录）" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <StackPanel x:Name="AllowedListPanel"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 用户屏蔽目录 -->
+                        <Border x:Name="CardBlocked" Grid.Column="2" CornerRadius="10" Padding="12" Background="#161920" BorderBrush="#262B36" BorderThickness="1">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <Button x:Name="BtnAddBlocked" DockPanel.Dock="Right" Style="{StaticResource LfBtn}"
+                                            Padding="10,4" FontSize="11.5" Content="+ 屏蔽目录" Click="OnAddBlockedClick"/>
+                                    <TextBlock x:Name="LblBlocked" Text="禁止访问目录（最高优先级拒绝）" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <StackPanel x:Name="BlockedListPanel"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- Tab 1: 13 项指令本地自检台 -->
+            <Border x:Name="PaneTester" Visibility="Collapsed" CornerRadius="10" Padding="12" Background="#161920" BorderBrush="#262B36" BorderThickness="1">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                        <ComboBox x:Name="TestCmdCombo" Style="{StaticResource LfCombo}" Width="210" Margin="0,0,8,0"
+                                  SelectionChanged="OnTestCmdChanged"/>
+                        <Button x:Name="BtnRunTest" DockPanel.Dock="Right" Style="{StaticResource LfBtn}" Background="#3D7FFF" Foreground="White"
+                                Content="▶ 本地试运行" Click="OnRunTestClick"/>
+                        <TextBlock x:Name="LblTestHint" Text="直接调用本地 13 项 files.* 引擎验证目录权限、黑名单与脱敏逻辑"
+                                   FontSize="12" Foreground="#9CA3AF" VerticalAlignment="Center" Margin="6,0"/>
+                    </DockPanel>
+                    <TextBox x:Name="EtTestArgs" DockPanel.Dock="Top" Height="88" AcceptsReturn="True" TextWrapping="Wrap"
+                             FontFamily="Consolas" FontSize="12.5" Padding="8" Margin="0,0,0,8"
+                             Background="#121419" Foreground="#F3F4F6" CaretBrush="#F3F4F6" BorderBrush="#2A2F3A" BorderThickness="1"/>
+                    <TextBox x:Name="EtTestOutput" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" Padding="8"
+                             Background="#121419" Foreground="#D1D5DB" BorderBrush="#2A2F3A" BorderThickness="1"/>
+                </DockPanel>
+            </Border>
+
+            <!-- Tab 2: 透明审计日志 -->
+            <Border x:Name="PaneAudit" Visibility="Collapsed" CornerRadius="10" Padding="12" Background="#161920" BorderBrush="#262B36" BorderThickness="1">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button x:Name="BtnCopyAudit" Style="{StaticResource LfBtn}" Padding="10,4" FontSize="12"
+                                    Content="复制日志" Margin="0,0,6,0" Click="OnCopyAuditClick"/>
+                            <Button x:Name="BtnClearAudit" Style="{StaticResource LfBtn}" Padding="10,4" FontSize="12"
+                                    Content="清空" Click="OnClearAuditClick"/>
+                        </StackPanel>
+                        <TextBlock x:Name="LblAuditTitle" Text="Muse AI 本地文件调用实时审计记录" FontSize="13.5" FontWeight="Bold" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="AuditListPanel"/>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+        </Grid>
+    </DockPanel>
+</Window>

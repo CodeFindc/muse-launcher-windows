@@ -16,6 +16,10 @@ public partial class MainWindow
     private JarvisSessionStore jarvisStore = null!;
     private ToolboxStore toolboxStore = null!;
     private LocalBrowserWindow? localBrowserWindow;
+    private LocalFilesNodeWindow? localFilesNodeWindow;
+    private LocalFilesNodeConfig localFilesConfig = new();
+    private MuseFilesNodeClient museFilesNode = null!;
+    private long activeFilesNodeAccountId = -1;
     private bool nativeUploadInFlight;
     private DispatcherTimer? railLongPressTimer;
     private long railLongPressAccountId = -1;
@@ -29,6 +33,18 @@ public partial class MainWindow
         toolboxStore = new ToolboxStore(
             Path.Combine(appDir, "Toolbox"),
             new DpapiSecretProtector("SharedToolbox.v1"));
+        localFilesConfig = LocalFilesConfigStore.Load();
+        museFilesNode = new MuseFilesNodeClient(() => localFilesConfig)
+        {
+            ApprovalHandler = HandleLocalFileApprovalAsync,
+        };
+    }
+
+    private void StopLocalFilesNodeOnClose()
+    {
+        var node = museFilesNode;
+        if (node != null)
+            _ = Task.Run(async () => { try { await node.StopAsync().ConfigureAwait(false); } catch { } });
     }
 
     private void OnHostJarvisNativeRequest(AccountWebHost host, string url, IReadOnlyDictionary<string, string> headers)
@@ -36,7 +52,11 @@ public partial class MainWindow
         if (closing) return;
         var acctId = host.AccountId;
         var hdrCopy = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
-        _ = Task.Run(() => jarvisStore.CaptureFromNativeRequest(acctId, url, hdrCopy));
+        _ = Task.Run(() =>
+        {
+            jarvisStore.CaptureFromNativeRequest(acctId, url, hdrCopy);
+            TryAutoConnectFilesNodeIfReady(acctId);
+        });
     }
 
     private void OnHostJarvisEvent(AccountWebHost host, string rawJson)
@@ -57,7 +77,11 @@ public partial class MainWindow
                     var u = root.TryGetProperty("url", out var uEl) ? uEl.GetString() : "";
                     var a = root.TryGetProperty("auth", out var aEl) ? aEl.GetString() : "";
                     var d = root.TryGetProperty("dir", out var dEl) ? dEl.GetString() : "";
-                    _ = Task.Run(() => jarvisStore.CaptureFromJsHook(accountId, u, a, d));
+                    _ = Task.Run(() =>
+                    {
+                        jarvisStore.CaptureFromJsHook(accountId, u, a, d);
+                        TryAutoConnectFilesNodeIfReady(accountId);
+                    });
                     break;
                 }
                 case "trace":
@@ -297,6 +321,148 @@ public partial class MainWindow
             return;
         }
         OpenAccountToolbox(current);
+    }
+
+    private void OnRailLocalFilesClick(object sender, RoutedEventArgs e) => OpenLocalFilesNodeWindow();
+
+    private void OpenLocalFilesNodeWindow()
+    {
+        if (closing) return;
+        if (localFilesNodeWindow != null)
+        {
+            try
+            {
+                if (localFilesNodeWindow.WindowState == WindowState.Minimized)
+                    localFilesNodeWindow.WindowState = WindowState.Normal;
+                localFilesNodeWindow.SyncActiveAccountHeader();
+                localFilesNodeWindow.Activate();
+                return;
+            }
+            catch
+            {
+                localFilesNodeWindow = null;
+            }
+        }
+
+        var bridge = new LocalFilesNodeWindow.HostBridge
+        {
+            GetCurrentAccount = () => store.FindById(store.GetCurrentId()),
+            GetConfig = () => localFilesConfig,
+            SaveConfig = cfg =>
+            {
+                localFilesConfig = cfg;
+                try { LocalFilesConfigStore.Save(cfg); } catch { }
+            },
+            ConnectCurrentAccountAsync = ConnectLocalFilesNodeForCurrentAccountAsync,
+            DisconnectAsync = async () =>
+            {
+                activeFilesNodeAccountId = -1;
+                await museFilesNode.StopAsync();
+            },
+            Toast = Toast,
+        };
+        var win = new LocalFilesNodeWindow(museFilesNode, bridge, palette) { Owner = this };
+        win.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(localFilesNodeWindow, win))
+                localFilesNodeWindow = null;
+        };
+        localFilesNodeWindow = win;
+        win.SyncActiveAccountHeader();
+        win.Show();
+    }
+
+    private async Task ConnectLocalFilesNodeForCurrentAccountAsync()
+    {
+        if (closing) return;
+        var acct = store.FindById(store.GetCurrentId());
+        if (acct == null)
+        {
+            Toast("请先选择一个账号");
+            return;
+        }
+        var creds = await Task.Run(() => jarvisStore.Load(acct.Id));
+        if (!creds.HasNativeNoise)
+        {
+            Toast("当前账号尚未捕获到 Muse VM 凭据，请先在主窗口打开 muse.ai 对话页");
+            return;
+        }
+        var lang = FingerprintProfile.ResolveEffectiveAcceptLanguage(acct.FpLanguage, Strings.CurrentPreference);
+        var ua = fingerprintIsolationEnabled
+            ? FingerprintProfile.Resolve(acct.Id, acct.FpSeed, null, acct.FpTimezone, acct.FpLanguage, true).UserAgent
+            : JarvisFsClient.DefaultUserAgent;
+        var clientId = LocalFilesConfigStore.GetOrCreateClientId(localFilesConfig, acct.Id);
+        var vmId = !string.IsNullOrWhiteSpace(creds.VmId)
+            ? creds.VmId
+            : (creds.VmHost.Contains('.') ? creds.VmHost[..creds.VmHost.IndexOf('.')] : "");
+
+        var ep = new MuseNodeEndpointConfig(
+            acct.Id,
+            acct.Name,
+            clientId,
+            creds.HasValidBaseUrl ? creds.BaseUrl : "https://hatch.metaaivm.com/",
+            vmId,
+            creds.EffectiveNoiseJwt,
+            creds.NotaryToken,
+            ua,
+            acct.Proxy,
+            lang);
+
+        activeFilesNodeAccountId = acct.Id;
+        await museFilesNode.StartAsync(ep);
+    }
+
+    private void OnActiveAccountChangedForFilesNode(long newAccountId)
+    {
+        localFilesNodeWindow?.SyncActiveAccountHeader();
+        if (activeFilesNodeAccountId > 0 && activeFilesNodeAccountId != newAccountId)
+        {
+            activeFilesNodeAccountId = -1;
+            _ = Task.Run(async () =>
+            {
+                try { await museFilesNode.StopAsync().ConfigureAwait(false); } catch { }
+                if (localFilesConfig.AutoConnect)
+                    TryAutoConnectFilesNodeIfReady(newAccountId);
+            });
+        }
+        else if (localFilesConfig.AutoConnect && museFilesNode.State == MuseNodeConnectionState.Stopped)
+        {
+            _ = Task.Run(() => TryAutoConnectFilesNodeIfReady(newAccountId));
+        }
+    }
+
+    private void TryAutoConnectFilesNodeIfReady(long accountId)
+    {
+        if (closing || !localFilesConfig.AutoConnect) return;
+        if (accountId != store.GetCurrentId()) return;
+        if (activeFilesNodeAccountId == accountId && museFilesNode.State is MuseNodeConnectionState.Registered or MuseNodeConnectionState.Connecting)
+            return;
+        var creds = jarvisStore.Load(accountId);
+        if (!creds.HasNativeNoise) return;
+        Dispatcher.BeginInvoke(async () =>
+        {
+            if (!closing && store.GetCurrentId() == accountId && localFilesConfig.AutoConnect)
+                await ConnectLocalFilesNodeForCurrentAccountAsync();
+        });
+    }
+
+    private async Task<LocalFileApprovalDecision> HandleLocalFileApprovalAsync(LocalFileApprovalRequest req, CancellationToken ct)
+    {
+        if (closing) return LocalFileApprovalDecision.Deny;
+        var winTcs = new TaskCompletionSource<LocalFilesNodeWindow?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            if (closing)
+            {
+                winTcs.TrySetResult(null);
+                return;
+            }
+            OpenLocalFilesNodeWindow();
+            winTcs.TrySetResult(localFilesNodeWindow);
+        });
+        var win = await winTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+        if (win == null) return LocalFileApprovalDecision.Deny;
+        return await win.EnqueueApprovalAsync(req, ct).ConfigureAwait(false);
     }
 
     private void OnRailLocalBrowserClick(object sender, RoutedEventArgs e) => OpenLocalBrowserCompanion();

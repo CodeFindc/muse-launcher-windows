@@ -1,0 +1,813 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace MuseLauncher.Core;
+
+public enum MuseNodeConnectionState
+{
+    Stopped = 0,
+    Connecting = 1,
+    Registered = 2,
+    Reconnecting = 3,
+    Unpaired = 4,
+    Failed = 5,
+}
+
+public sealed record MuseNodeInvokeEnvelope(
+    string InvokeId,
+    string Command,
+    JsonObject Args,
+    int? ServerTimeoutMs);
+
+/// <summary>
+/// 复刻 Muse.Core.Node.EventLineBuffer：从 /chat/subscribe 长连接字节流安全切分 NDJSON（亦兼容 SSE data: 前缀）。
+/// </summary>
+public sealed class MuseEventLineBuffer
+{
+    public const int MaxEventBytes = 16 * 1024 * 1024;
+    public const int MaxLinesPerChunk = 4096;
+
+    private readonly MemoryStream lineBuf = new();
+    private bool discarding;
+
+    public List<JsonObject> Append(ReadOnlySpan<byte> chunk)
+    {
+        var events = new List<JsonObject>();
+        var linesInChunk = 0;
+        for (var i = 0; i < chunk.Length; i++)
+        {
+            var b = chunk[i];
+            if (b == (byte)'\n')
+            {
+                linesInChunk++;
+                if (linesInChunk > MaxLinesPerChunk)
+                {
+                    Reset();
+                    break;
+                }
+                TryEmitLine(events);
+                lineBuf.SetLength(0);
+                discarding = false;
+                continue;
+            }
+            if (discarding) continue;
+            if (lineBuf.Length >= MaxEventBytes)
+            {
+                discarding = true;
+                lineBuf.SetLength(0);
+                continue;
+            }
+            lineBuf.WriteByte(b);
+        }
+        return events;
+    }
+
+    public void Reset()
+    {
+        lineBuf.SetLength(0);
+        discarding = false;
+    }
+
+    private void TryEmitLine(List<JsonObject> output)
+    {
+        if (discarding || lineBuf.Length == 0) return;
+        var text = Encoding.UTF8.GetString(lineBuf.GetBuffer(), 0, (int)lineBuf.Length).Trim();
+        if (text.Length == 0) return;
+        if (text.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            text = text[5..].Trim();
+        if (text.Length < 2 || text[0] != '{' || text[^1] != '}') return;
+        try
+        {
+            if (JsonNode.Parse(text) is JsonObject obj)
+                output.Add(obj);
+        }
+        catch { }
+    }
+}
+
+/// <summary>
+/// 复刻 Muse_6.20.0.0-Windows (Muse.Core.Node.NodeProtocol) 的官方节点协议帧构造与解析器。
+/// </summary>
+public static class MuseNodeProtocol
+{
+    public const string PlatformWindows = "windows";
+    public const string PlatformAndroid = "android";
+    public const string ClientVersion = "6.20.0.0";
+    public const int MaxInvokeIdLength = 256;
+    public const int MaxResultBytes = 16_711_680;
+
+    public const string PathChatSubscribe = "/chat/subscribe";
+    public const string PathRegisterCapabilities = "/client/register-capabilities";
+    public const string PathInvokeResult = "/client/invoke-result";
+    public const string PathPing = "/api/ping";
+    public const string PathUnpair = "/nodes/unpair";
+
+    private static readonly HashSet<string> EnvelopeKeys = new(StringComparer.Ordinal)
+    {
+        "request_id", "invoke_id", "command_id", "node_id", "client_id", "idempotency_key", "timeout_ms", "command",
+    };
+
+    public static JsonObject BuildRegisterCapabilitiesPayload(
+        string clientId,
+        string displayName,
+        string platform = PlatformWindows,
+        string version = ClientVersion,
+        string? homeHint = null)
+    {
+        return new JsonObject
+        {
+            ["client_id"] = clientId,
+            ["platform"] = platform,
+            ["display_name"] = string.IsNullOrWhiteSpace(displayName) ? "Windows PC" : displayName.Trim(),
+            ["version"] = version,
+            ["device_metadata"] = new JsonObject
+            {
+                ["device_family"] = "PC",
+                ["model_id"] = "PC",
+                ["is_wakeup_supported"] = false,
+                ["delivery_app"] = "hatch",
+            },
+            ["enabled_permissions"] = new JsonArray(),
+            ["capabilities"] = new JsonObject
+            {
+                ["data_sources"] = new JsonObject(),
+                ["device_commands"] = LocalFilesCommandEngine.BuildOfficialDeviceCommandsJson(homeHint),
+                ["hatch_app_commands"] = new JsonObject(),
+            },
+        };
+    }
+
+    public static MuseNodeInvokeEnvelope? TryParseClientInvoke(JsonObject evt)
+    {
+        if (evt == null) return null;
+        var type = GetStr(evt, "type");
+        var eventName = GetStr(evt, "event");
+        var methodName = GetStr(evt, "method");
+
+        JsonObject? payload = null;
+        if (string.Equals(eventName, "client.invoke", StringComparison.Ordinal))
+            payload = evt["payload"] as JsonObject ?? evt["params"] as JsonObject;
+        else if (string.Equals(methodName, "client.invoke", StringComparison.Ordinal))
+            payload = evt["params"] as JsonObject ?? evt["payload"] as JsonObject;
+        else if (string.Equals(type, "event", StringComparison.Ordinal) && string.Equals(eventName, "client.invoke", StringComparison.Ordinal))
+            payload = evt["payload"] as JsonObject;
+
+        if (payload == null) return null;
+
+        var invokeId = FirstNonEmpty(GetStr(payload, "invoke_id"), GetStr(payload, "request_id"), GetStr(evt, "id"));
+        var command = FirstNonEmpty(GetStr(payload, "command"), GetStr(payload, "command_id"));
+        if (string.IsNullOrWhiteSpace(invokeId) || invokeId.Length > MaxInvokeIdLength || string.IsNullOrWhiteSpace(command))
+            return null;
+
+        var args = new JsonObject();
+        var paramsJsonStr = GetStr(payload, "params_json");
+        if (!string.IsNullOrWhiteSpace(paramsJsonStr))
+        {
+            try
+            {
+                if (JsonNode.Parse(paramsJsonStr) is JsonObject parsed)
+                {
+                    foreach (var kv in parsed)
+                        args[kv.Key] = kv.Value?.DeepClone();
+                }
+            }
+            catch { }
+        }
+        else if (payload["params"] is JsonObject nestedParams)
+        {
+            foreach (var kv in nestedParams)
+                args[kv.Key] = kv.Value?.DeepClone();
+        }
+        else
+        {
+            foreach (var kv in payload)
+            {
+                if (!EnvelopeKeys.Contains(kv.Key))
+                    args[kv.Key] = kv.Value?.DeepClone();
+            }
+        }
+
+        int? timeoutMs = null;
+        if (payload["timeout_ms"] is JsonValue tv && tv.TryGetValue<int>(out var tm) && tm > 0)
+            timeoutMs = tm;
+
+        return new MuseNodeInvokeEnvelope(invokeId, command, args, timeoutMs);
+    }
+
+    public static bool IsUnpairedEvent(JsonObject evt, string ownClientId)
+    {
+        if (evt == null) return false;
+        if (!string.Equals(GetStr(evt, "event"), "node.unpaired", StringComparison.Ordinal)) return false;
+        var payload = evt["payload"] as JsonObject;
+        var targetId = payload != null ? GetStr(payload, "node_id") : "";
+        return string.IsNullOrEmpty(targetId) || string.Equals(targetId, ownClientId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static int? TryGetServiceNoticeCode(JsonObject evt)
+    {
+        if (evt == null || !string.Equals(GetStr(evt, "event"), "service.notice", StringComparison.Ordinal)) return null;
+        if (evt["payload"] is JsonObject p && p["code"] is JsonValue v && v.TryGetValue<int>(out var code))
+            return code;
+        return null;
+    }
+
+    public static JsonObject BuildInvokeResultPayload(
+        string clientId,
+        string invokeId,
+        string command,
+        LocalFileCommandResult result)
+    {
+        var env = new JsonObject
+        {
+            ["client_id"] = clientId,
+            ["invoke_id"] = invokeId,
+            ["command"] = command,
+            ["ok"] = result.Ok,
+        };
+
+        if (result.Ok)
+        {
+            var payload = result.Payload ?? new JsonObject { ["ok"] = true };
+            env["payload_json"] = payload.ToJsonString();
+            if (result.Files != null && result.Files.Count > 0)
+            {
+                var arr = new JsonArray();
+                foreach (var f in result.Files)
+                {
+                    arr.Add(new JsonObject
+                    {
+                        ["name"] = f.Name,
+                        ["mime_type"] = f.MimeType,
+                        ["data_base64"] = Convert.ToBase64String(f.Data),
+                    });
+                }
+                env["files"] = arr;
+            }
+        }
+        else
+        {
+            env["error"] = new JsonObject
+            {
+                ["code"] = string.IsNullOrWhiteSpace(result.ErrorCode) ? "internal_error" : result.ErrorCode,
+                ["message"] = string.IsNullOrWhiteSpace(result.ErrorMessage) ? "The command failed." : result.ErrorMessage,
+            };
+        }
+
+        if (Encoding.UTF8.GetByteCount(env.ToJsonString()) > MaxResultBytes)
+        {
+            return new JsonObject
+            {
+                ["client_id"] = clientId,
+                ["invoke_id"] = invokeId,
+                ["command"] = command,
+                ["ok"] = false,
+                ["error"] = new JsonObject
+                {
+                    ["code"] = "too_large",
+                    ["message"] = "The result was too large to send.",
+                },
+            };
+        }
+        return env;
+    }
+
+    private static string GetStr(JsonObject obj, string key)
+        => obj.TryGetPropertyValue(key, out var node) && node is JsonValue jv && jv.TryGetValue<string>(out var s) ? (s ?? "") : "";
+
+    private static string FirstNonEmpty(params string[] vals)
+        => vals.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? "";
+}
+
+/// <summary>
+/// 复用活跃的 NativeNoiseClient 隧道执行 files.upload (/fs/upload) 与 files.download (/fs/stat + /fs/raw Range) 双向文件传输。
+/// </summary>
+internal sealed class NoiseVmFileTransferBridge : IVmFileTransferBridge
+{
+    private const int DownloadRangeBytes = 8 * 1024 * 1024;
+    private readonly NativeNoiseClient noise;
+    private readonly string bearerJwt;
+
+    public NoiseVmFileTransferBridge(NativeNoiseClient noise, string bearerJwt)
+    {
+        this.noise = noise;
+        this.bearerJwt = bearerJwt;
+    }
+
+    public async Task<(bool Ok, string? UploadedPath, long BytesWritten, string? Error)> UploadFileToVmAsync(
+        string localFilePath, string originalName, CancellationToken ct)
+    {
+        var safeName = JarvisFsClient.SanitizeFilename(string.IsNullOrWhiteSpace(originalName) ? "file" : originalName);
+        var targetPath = $"uploads/{Guid.NewGuid():N}/{safeName}";
+
+        var r = await noise.UploadMultipartOnOpenAsync("/fs/upload", targetPath, localFilePath, overwrite: false, optimisticForSend: false, null, ct).ConfigureAwait(false);
+        if (!r.Ok)
+        {
+            r = await noise.UploadViaFsWriteOnOpenAsync(targetPath, localFilePath, overwrite: false, null, ct).ConfigureAwait(false);
+        }
+        if (!r.Ok)
+            return (false, null, 0, r.Error ?? $"HTTP {r.Status}");
+
+        var outPath = targetPath;
+        var bytesWritten = r.BytesTransferred;
+        try
+        {
+            if (JsonNode.Parse(r.Text()) is JsonObject obj)
+            {
+                if (obj["path"] is JsonValue pv && pv.TryGetValue<string>(out var p) && !string.IsNullOrWhiteSpace(p))
+                    outPath = p;
+                else if (obj["result"] is JsonObject resObj && resObj["path"] is JsonValue rpv && rpv.TryGetValue<string>(out var rp) && !string.IsNullOrWhiteSpace(rp))
+                    outPath = rp;
+                if (obj["bytes_written"] is JsonValue bv && bv.TryGetValue<long>(out var bw))
+                    bytesWritten = bw;
+            }
+        }
+        catch { }
+
+        return (true, outPath, bytesWritten, null);
+    }
+
+    public async Task<(bool Ok, byte[]? Data, string? ErrorCode, string? ErrorMessage)> DownloadFileFromVmAsync(
+        string vmPath, long maxBytes, CancellationToken ct)
+    {
+        var authHeaders = string.IsNullOrWhiteSpace(bearerJwt)
+            ? null
+            : new List<(string, string)> { ("Authorization", "Bearer " + bearerJwt) };
+
+        var statBody = Encoding.UTF8.GetBytes(new JsonObject { ["path"] = vmPath }.ToJsonString());
+        var statResp = await noise.RequestOnOpenWithHeadersAsync("POST", "/fs/stat", "application/json", statBody, authHeaders, ct).ConfigureAwait(false);
+        if (statResp.Status == 404)
+            return (false, null, "not_found", "No file at that path on the VM.");
+        if (!statResp.Ok)
+            return (false, null, "temporarily_unavailable", statResp.Error ?? $"VM stat failed (HTTP {statResp.Status})");
+
+        long size = -1;
+        string kind = "";
+        try
+        {
+            if (JsonNode.Parse(statResp.Text()) is JsonObject obj)
+            {
+                var src = obj["result"] as JsonObject ?? obj;
+                if (src["kind"] is JsonValue kv && kv.TryGetValue<string>(out var k)) kind = k ?? "";
+                if (src["size"] is JsonValue sv && sv.TryGetValue<long>(out var sz)) size = sz;
+            }
+        }
+        catch { }
+
+        if (!string.Equals(kind, "file", StringComparison.OrdinalIgnoreCase))
+            return (false, null, "invalid_params", "That VM path is not a regular file.");
+        if (size < 0 || size > maxBytes)
+            return (false, null, "invalid_params", $"That file is over {maxBytes / (1024 * 1024)} MB, too large to download.");
+        if (size == 0)
+            return (true, Array.Empty<byte>(), null, null);
+
+        var escaped = string.Join('/', vmPath.Split('/').Select(Uri.EscapeDataString));
+        var rawPath = "/fs/raw/" + escaped;
+
+        var buf = new byte[size];
+        long offset = 0;
+        while (offset < size)
+        {
+            var end = Math.Min(size - 1, offset + DownloadRangeBytes - 1);
+            var headers = new List<(string, string)> { ("Range", $"bytes={offset}-{end}") };
+            if (!string.IsNullOrWhiteSpace(bearerJwt))
+                headers.Add(("Authorization", "Bearer " + bearerJwt));
+
+            var resp = await noise.RequestOnOpenWithHeadersAsync("GET", rawPath, null, Array.Empty<byte>(), headers, ct).ConfigureAwait(false);
+            if (!resp.Ok && resp.Status != 206)
+                return (false, null, "temporarily_unavailable", resp.Error ?? $"VM download failed (HTTP {resp.Status})");
+            if (resp.Body == null || resp.Body.Length == 0)
+                return (false, null, "temporarily_unavailable", "VM returned empty chunk.");
+
+            var toCopy = (int)Math.Min(resp.Body.Length, size - offset);
+            Buffer.BlockCopy(resp.Body, 0, buf, (int)offset, toCopy);
+            offset += toCopy;
+        }
+        return (true, buf, null, null);
+    }
+}
+
+public sealed record MuseNodeEndpointConfig(
+    long AccountId,
+    string AccountName,
+    string ClientId,
+    string EdgeBaseUrl,
+    string VmId,
+    string Jwt,
+    string NotaryToken,
+    string UserAgent,
+    string RawProxy,
+    string AcceptLanguage);
+
+/// <summary>
+/// Windows 端原生 Muse 文件节点常驻客户端（复刻 Muse.Core.Node.NodeClient + NodeSupervisor）：
+/// 经由 Noise XX 隧道订阅 /chat/subscribe、注册 13 项 files.* 能力、维持心跳与自动重连，
+/// 实时执行 Muse VM 下发的 client.invoke 并将结果通过 /client/invoke-result 回执。
+/// </summary>
+public sealed class MuseFilesNodeClient : IAsyncDisposable
+{
+    private const int KeepaliveIntervalMs = 25_000;
+    private const int MaxInvocationsInFlight = 64;
+    private const int RememberedInvokeIds = 256;
+    private const int MaxAuditEntries = 500;
+    private static readonly TimeSpan TaskGrantDuration = TimeSpan.FromMinutes(5);
+
+    private readonly Func<LocalFilesNodeConfig> configProvider;
+    private readonly LocalFilesCommandEngine engine;
+    private readonly object stateLock = new();
+    private readonly HashSet<string> seenInvokeIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> seenInvokeOrder = new();
+    private readonly List<LocalFileAuditEntry> auditLog = new();
+
+    private CancellationTokenSource? runCts;
+    private Task? supervisorTask;
+    private NativeNoiseClient? activeNoise;
+    private long subscribeStreamId;
+    private int inFlightCount;
+    private DateTimeOffset taskGrantUntilUtc = DateTimeOffset.MinValue;
+    private MuseNodeEndpointConfig? currentEndpoint;
+
+    public MuseNodeConnectionState State { get; private set; } = MuseNodeConnectionState.Stopped;
+    public string StatusMessage { get; private set; } = "未连接";
+    public int RegisteredCommandCount { get; private set; }
+    public int InvocationsServed { get; private set; }
+    public string ActiveClientId => currentEndpoint?.ClientId ?? "";
+    public LocalFilesCommandEngine Engine => engine;
+
+    public event Action<MuseNodeConnectionState, string>? StateChanged;
+    public event Action<LocalFileAuditEntry>? AuditLogged;
+
+    /// <summary>当需要人工审批写/删等操作时由 UI 注入异步审批器；未注入时默认拒绝需审批的操作。</summary>
+    public Func<LocalFileApprovalRequest, CancellationToken, Task<LocalFileApprovalDecision>>? ApprovalHandler { get; set; }
+
+    public MuseFilesNodeClient(Func<LocalFilesNodeConfig> configProvider, LocalFilesCommandEngine? customEngine = null)
+    {
+        this.configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
+        engine = customEngine ?? new LocalFilesCommandEngine(new LocalFilesPolicy(configProvider));
+    }
+
+    public IReadOnlyList<LocalFileAuditEntry> GetAuditLog()
+    {
+        lock (stateLock) return auditLog.ToArray();
+    }
+
+    public void ClearAuditLog()
+    {
+        lock (stateLock) auditLog.Clear();
+    }
+
+    public void RevokeTaskGrant()
+    {
+        lock (stateLock) taskGrantUntilUtc = DateTimeOffset.MinValue;
+    }
+
+    public bool IsTaskGrantActive
+    {
+        get { lock (stateLock) return DateTimeOffset.UtcNow < taskGrantUntilUtc; }
+    }
+
+    public async Task StartAsync(MuseNodeEndpointConfig endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        if (string.IsNullOrWhiteSpace(endpoint.VmId) || string.IsNullOrWhiteSpace(endpoint.Jwt))
+        {
+            SetState(MuseNodeConnectionState.Failed, "当前账号尚未捕获到 Muse VM 凭据（请在主窗口打开对话页等待就绪）");
+            return;
+        }
+
+        await StopAsync().ConfigureAwait(false);
+        currentEndpoint = endpoint;
+        var cts = new CancellationTokenSource();
+        runCts = cts;
+        SetState(MuseNodeConnectionState.Connecting, $"正在连接 Muse VM ({endpoint.VmId[..Math.Min(8, endpoint.VmId.Length)]}…)");
+        supervisorTask = Task.Run(() => SupervisorLoopAsync(endpoint, cts.Token), CancellationToken.None);
+    }
+
+    public async Task StopAsync()
+    {
+        var cts = Interlocked.Exchange(ref runCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+        var n = Interlocked.Exchange(ref activeNoise, null);
+        var sid = Interlocked.Exchange(ref subscribeStreamId, 0);
+        if (n != null)
+        {
+            try { if (sid > 0) await n.UnsubscribeStreamAsync(sid, CancellationToken.None).ConfigureAwait(false); } catch { }
+            try { await n.CloseAsync().ConfigureAwait(false); } catch { }
+        }
+        var task = Interlocked.Exchange(ref supervisorTask, null);
+        if (task != null)
+        {
+            try { await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); } catch { }
+        }
+        cts?.Dispose();
+        RegisteredCommandCount = 0;
+        SetState(MuseNodeConnectionState.Stopped, "已停止本地文件节点");
+    }
+
+    private async Task SupervisorLoopAsync(MuseNodeEndpointConfig ep, CancellationToken ct)
+    {
+        var backoffSeconds = 2;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var outcome = await RunSingleSessionAsync(ep, ct).ConfigureAwait(false);
+                if (outcome == SessionEndReason.Unpaired)
+                {
+                    SetState(MuseNodeConnectionState.Unpaired, "服务端已移除此节点配对，需重新手动连接");
+                    return;
+                }
+                if (ct.IsCancellationRequested) return;
+                backoffSeconds = outcome == SessionEndReason.WasRegistered ? 2 : Math.Min(30, backoffSeconds * 2);
+                SetState(MuseNodeConnectionState.Reconnecting, $"连接已断开，{backoffSeconds}s 后自动重连…");
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (ct.IsCancellationRequested) return;
+                backoffSeconds = Math.Min(30, backoffSeconds * 2);
+                SetState(MuseNodeConnectionState.Reconnecting, $"连接异常（{ex.Message}），{backoffSeconds}s 后重试…");
+            }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private enum SessionEndReason { Disconnected, WasRegistered, Unpaired }
+
+    private async Task<SessionEndReason> RunSingleSessionAsync(MuseNodeEndpointConfig ep, CancellationToken ct)
+    {
+        SetState(MuseNodeConnectionState.Connecting, "正在建立 Noise XX 加密隧道…");
+        await using var noise = new NativeNoiseClient(
+            ep.EdgeBaseUrl, ep.VmId, ep.Jwt, ep.NotaryToken, ep.UserAgent, ep.RawProxy, ep.AcceptLanguage,
+            timeoutMs: 120_000,
+            appId: NativeNoiseClient.OfficialNodeAppId,
+            appVersion: NativeNoiseClient.OfficialNodeAppVersion);
+
+        activeNoise = noise;
+        var streamClosedTcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unpairedFlag = 0;
+        var lineBuffer = new MuseEventLineBuffer();
+        var vmBridge = new NoiseVmFileTransferBridge(noise, ep.Jwt);
+
+        try
+        {
+            await noise.ConnectAsync(ct).ConfigureAwait(false);
+
+            // 1. POST /chat/subscribe 开启长连接事件流
+            var (subRes, sid) = await noise.SubscribeStreamAsync(
+                MuseNodeProtocol.PathChatSubscribe,
+                Encoding.UTF8.GetBytes("{}"),
+                chunk =>
+                {
+                    var events = lineBuffer.Append(chunk);
+                    foreach (var evt in events)
+                    {
+                        if (MuseNodeProtocol.IsUnpairedEvent(evt, ep.ClientId))
+                        {
+                            Interlocked.Exchange(ref unpairedFlag, 1);
+                            streamClosedTcs.TrySetResult("unpaired");
+                            return;
+                        }
+                        var notice = MuseNodeProtocol.TryGetServiceNoticeCode(evt);
+                        if (notice is 1001 or 1006 or 1012)
+                        {
+                            streamClosedTcs.TrySetResult("vm_restart_" + notice);
+                            return;
+                        }
+                        var invoke = MuseNodeProtocol.TryParseClientInvoke(evt);
+                        if (invoke != null)
+                        {
+                            _ = Task.Run(() => HandleInvokeAsync(noise, vmBridge, ep, invoke, ct), CancellationToken.None);
+                        }
+                    }
+                },
+                endReason => streamClosedTcs.TrySetResult(endReason ?? "ended"),
+                openTimeoutMs: 20_000,
+                ct: ct).ConfigureAwait(false);
+
+            if (!subRes.Ok)
+            {
+                SetState(MuseNodeConnectionState.Failed, $"订阅 /chat/subscribe 失败: {subRes.Error ?? ("HTTP " + subRes.Status)}");
+                return SessionEndReason.Disconnected;
+            }
+            subscribeStreamId = sid;
+
+            // 2. POST /client/register-capabilities 注册全部 13 项 files.* 工具
+            var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
+                ep.ClientId,
+                $"Windows PC ({Environment.MachineName})",
+                MuseNodeProtocol.PlatformWindows,
+                MuseNodeProtocol.ClientVersion,
+                engine.Policy.HomeDirectory);
+
+            var regResp = await noise.RequestOnOpenAsync(
+                "POST",
+                MuseNodeProtocol.PathRegisterCapabilities,
+                "application/json",
+                Encoding.UTF8.GetBytes(regPayload.ToJsonString()),
+                ct).ConfigureAwait(false);
+
+            if (!regResp.Ok)
+            {
+                SetState(MuseNodeConnectionState.Failed, $"注册本地文件节点失败: {regResp.Error ?? ("HTTP " + regResp.Status)}");
+                return SessionEndReason.Disconnected;
+            }
+
+            RegisteredCommandCount = LocalFilesCommandEngine.AllCommandNames.Count;
+            SetState(MuseNodeConnectionState.Registered,
+                $"已注册原生文件节点（{RegisteredCommandCount} 项 files.* 工具在线 · 代理: {noise.ProxyMode}）");
+
+            // 3. 心跳循环 + 等待流关闭
+            while (!ct.IsCancellationRequested && !streamClosedTcs.Task.IsCompleted)
+            {
+                var delayTask = Task.Delay(KeepaliveIntervalMs, ct);
+                var done = await Task.WhenAny(streamClosedTcs.Task, delayTask).ConfigureAwait(false);
+                if (done == streamClosedTcs.Task) break;
+
+                var pingBody = Encoding.UTF8.GetBytes("{\"presence\":\"active\"}");
+                var pingResp = await noise.RequestOnOpenAsync("POST", MuseNodeProtocol.PathPing, "application/json", pingBody, ct).ConfigureAwait(false);
+                if (!pingResp.Ok) break;
+            }
+
+            return Volatile.Read(ref unpairedFlag) != 0 ? SessionEndReason.Unpaired : SessionEndReason.WasRegistered;
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref activeNoise, null, noise);
+            Interlocked.Exchange(ref subscribeStreamId, 0);
+        }
+    }
+
+    private async Task HandleInvokeAsync(
+        NativeNoiseClient noise,
+        IVmFileTransferBridge vmBridge,
+        MuseNodeEndpointConfig ep,
+        MuseNodeInvokeEnvelope invoke,
+        CancellationToken ct)
+    {
+        if (!TryClaimInvokeId(invoke.InvokeId)) return;
+        if (Interlocked.Increment(ref inFlightCount) > MaxInvocationsInFlight)
+        {
+            Interlocked.Decrement(ref inFlightCount);
+            var busy = LocalFileCommandResult.Fail("temporarily_unavailable", "Too many file operations in flight.");
+            await DeliverInvokeResultAsync(noise, ep.ClientId, invoke, busy, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var sw = Stopwatch.StartNew();
+        LocalFileCommandResult result;
+        var targetPath = ExtractTargetForAudit(invoke.Args);
+        try
+        {
+            var cfg = configProvider();
+            var needApproval = LocalFilesPolicy.RequiresApproval(invoke.Command, cfg, IsTaskGrantActive);
+            if (needApproval)
+            {
+                var handler = ApprovalHandler;
+                if (handler == null)
+                {
+                    result = LocalFileCommandResult.Fail("permission_denied", "File operation requires user approval in Muse Launcher.");
+                }
+                else
+                {
+                    var req = new LocalFileApprovalRequest(
+                        invoke.InvokeId,
+                        invoke.Command,
+                        engine.DescribeAction(invoke.Command, invoke.Args),
+                        invoke.Args.ToJsonString(),
+                        invoke.Command == "files.delete");
+
+                    using var approveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    approveCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp((invoke.ServerTimeoutMs ?? 90_000) / 1000 - 5, 15, 100)));
+                    LocalFileApprovalDecision decision;
+                    try
+                    {
+                        decision = await handler(req, approveCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        decision = LocalFileApprovalDecision.Deny;
+                    }
+
+                    if (decision == LocalFileApprovalDecision.Deny)
+                    {
+                        result = LocalFileCommandResult.Fail("permission_denied", "The user declined this local file operation.");
+                    }
+                    else
+                    {
+                        if (decision == LocalFileApprovalDecision.AllowForTask && invoke.Command != "files.delete")
+                        {
+                            lock (stateLock) taskGrantUntilUtc = DateTimeOffset.UtcNow + TaskGrantDuration;
+                        }
+                        result = await engine.ExecuteAsync(invoke.Command, invoke.Args, vmBridge, ct).ConfigureAwait(false);
+                    }
+                }
+            }
+            else
+            {
+                result = await engine.ExecuteAsync(invoke.Command, invoke.Args, vmBridge, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            result = LocalFileCommandResult.Fail("internal_error", ex.Message);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref inFlightCount);
+        }
+
+        sw.Stop();
+        InvocationsServed++;
+        var entry = new LocalFileAuditEntry(
+            DateTimeOffset.UtcNow,
+            invoke.Command,
+            targetPath,
+            result.Ok,
+            result.Ok ? result.Summary : ($"{result.ErrorCode}: {result.ErrorMessage}"),
+            sw.ElapsedMilliseconds);
+        RecordAudit(entry);
+
+        await DeliverInvokeResultAsync(noise, ep.ClientId, invoke, result, ct).ConfigureAwait(false);
+    }
+
+    private static async Task DeliverInvokeResultAsync(
+        NativeNoiseClient noise,
+        string clientId,
+        MuseNodeInvokeEnvelope invoke,
+        LocalFileCommandResult result,
+        CancellationToken ct)
+    {
+        var bodyObj = MuseNodeProtocol.BuildInvokeResultPayload(clientId, invoke.InvokeId, invoke.Command, result);
+        var bytes = Encoding.UTF8.GetBytes(bodyObj.ToJsonString());
+
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            if (ct.IsCancellationRequested || !noise.IsConnected) return;
+            try
+            {
+                var resp = await noise.RequestOnOpenAsync("POST", MuseNodeProtocol.PathInvokeResult, "application/json", bytes, ct).ConfigureAwait(false);
+                if (resp.Ok) return;
+            }
+            catch { }
+            if (attempt < 3)
+            {
+                try { await Task.Delay(500 * attempt, ct).ConfigureAwait(false); }
+                catch { return; }
+            }
+        }
+    }
+
+    private bool TryClaimInvokeId(string id)
+    {
+        lock (stateLock)
+        {
+            if (!seenInvokeIds.Add(id)) return false;
+            seenInvokeOrder.Enqueue(id);
+            while (seenInvokeOrder.Count > RememberedInvokeIds)
+            {
+                var old = seenInvokeOrder.Dequeue();
+                seenInvokeIds.Remove(old);
+            }
+            return true;
+        }
+    }
+
+    private void RecordAudit(LocalFileAuditEntry entry)
+    {
+        lock (stateLock)
+        {
+            if (auditLog.Count >= MaxAuditEntries) auditLog.RemoveAt(0);
+            auditLog.Add(entry);
+        }
+        AuditLogged?.Invoke(entry);
+    }
+
+    private void SetState(MuseNodeConnectionState state, string msg)
+    {
+        State = state;
+        StatusMessage = msg;
+        StateChanged?.Invoke(state, msg);
+    }
+
+    private static string ExtractTargetForAudit(JsonObject args)
+    {
+        foreach (var k in new[] { "path", "from_path", "vm_path", "paths_json" })
+        {
+            if (args.TryGetPropertyValue(k, out var n) && n is JsonValue jv && jv.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
+                return s.Length > 120 ? s[..120] + "…" : s;
+        }
+        return "";
+    }
+
+    public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+}
