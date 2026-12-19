@@ -35,7 +35,9 @@ public sealed record LocalFileApprovalRequest(
     string Command,
     string ActionSummary,
     string Detail,
-    bool IsDestructive);
+    bool IsDestructive,
+    long AccountId = 0,
+    string AccountName = "");
 
 public sealed record LocalFileAuditEntry(
     DateTimeOffset TimestampUtc,
@@ -43,7 +45,9 @@ public sealed record LocalFileAuditEntry(
     string TargetPath,
     bool Ok,
     string Summary,
-    long DurationMs);
+    long DurationMs,
+    long AccountId = 0,
+    string AccountName = "");
 
 public sealed class LocalFilesNodeConfig
 {
@@ -79,15 +83,16 @@ public static class LocalFilesConfigStore
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "MuseLauncher", "local_files_node.json");
 
-    public static LocalFilesNodeConfig Load()
+    public static LocalFilesNodeConfig Load(string? configPath = null)
     {
+        var path = string.IsNullOrWhiteSpace(configPath) ? ConfigPath : configPath;
         lock (Gate)
         {
             try
             {
-                if (File.Exists(ConfigPath))
+                if (File.Exists(path))
                 {
-                    var raw = File.ReadAllText(ConfigPath, Encoding.UTF8);
+                    var raw = File.ReadAllText(path, Encoding.UTF8);
                     var cfg = JsonSerializer.Deserialize<LocalFilesNodeConfig>(raw);
                     if (cfg != null)
                     {
@@ -103,36 +108,85 @@ public static class LocalFilesConfigStore
         }
     }
 
-    public static void Save(LocalFilesNodeConfig config)
+    public static void Save(LocalFilesNodeConfig config, string? configPath = null)
     {
         ArgumentNullException.ThrowIfNull(config);
+        var path = string.IsNullOrWhiteSpace(configPath) ? ConfigPath : configPath;
         lock (Gate)
         {
-            var dir = Path.GetDirectoryName(ConfigPath);
+            var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var tmp = ConfigPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(config, JsonOpts), Encoding.UTF8);
-            File.Move(tmp, ConfigPath, overwrite: true);
+            File.Move(tmp, path, overwrite: true);
         }
     }
 
-    public static string GetOrCreateClientId(LocalFilesNodeConfig config, long accountId)
+    public static string GetOrCreateClientId(LocalFilesNodeConfig config, long accountId, string? configPath = null)
     {
+        ArgumentNullException.ThrowIfNull(config);
+        return GetOrCreateClientId(
+            () => config,
+            next => config.AccountClientIds = next.AccountClientIds,
+            accountId,
+            configPath);
+    }
+
+    /// <summary>
+    /// 原子读改写生成/读取账号 ClientId：锁内始终基于 currentProvider() 获取最新配置再落盘，
+    /// 彻底杜绝后台建连线程拿旧 config 引用写盘回滚 UI 刚收紧的白名单/屏蔽目录安全策略。
+    /// </summary>
+    public static string GetOrCreateClientId(
+        Func<LocalFilesNodeConfig> currentProvider,
+        Action<LocalFilesNodeConfig> commit,
+        long accountId,
+        string? configPath = null)
+    {
+        ArgumentNullException.ThrowIfNull(currentProvider);
+        ArgumentNullException.ThrowIfNull(commit);
         var key = accountId.ToString();
         lock (Gate)
         {
-            var curIds = config.AccountClientIds;
+            var latest = currentProvider();
+            var curIds = latest.AccountClientIds;
             if (curIds != null && curIds.TryGetValue(key, out var existing) && Guid.TryParse(existing, out var g))
                 return g.ToString("D");
             var created = Guid.NewGuid().ToString("D");
-            // Copy-on-Write 替换字典引用，防止后台读取线程迭代 AccountClientIds 时触发并发修改异常
-            var nextIds = curIds != null
-                ? new Dictionary<string, string>(curIds, StringComparer.Ordinal)
-                : new Dictionary<string, string>(StringComparer.Ordinal);
-            nextIds[key] = created;
-            config.AccountClientIds = nextIds;
-            try { Save(config.Clone()); } catch { }
+            var next = latest.Clone();
+            next.AccountClientIds[key] = created;
+            commit(next);
+            try { Save(next, configPath); } catch { }
             return created;
+        }
+    }
+
+    /// <summary>
+    /// 原子保存策略配置：在 Gate 锁内合并当前最新的 AccountClientIds，防止 UI 保存策略冲掉后台刚生成的账号 UUID。
+    /// </summary>
+    public static LocalFilesNodeConfig SavePolicyPreservingClientIds(
+        LocalFilesNodeConfig updated,
+        Func<LocalFilesNodeConfig> currentProvider,
+        Action<LocalFilesNodeConfig> commit,
+        string? configPath = null)
+    {
+        ArgumentNullException.ThrowIfNull(updated);
+        ArgumentNullException.ThrowIfNull(currentProvider);
+        ArgumentNullException.ThrowIfNull(commit);
+        lock (Gate)
+        {
+            var merged = updated.Clone();
+            var latest = currentProvider();
+            if (latest.AccountClientIds != null)
+            {
+                foreach (var kv in latest.AccountClientIds)
+                {
+                    if (!merged.AccountClientIds.ContainsKey(kv.Key))
+                        merged.AccountClientIds[kv.Key] = kv.Value;
+                }
+            }
+            commit(merged);
+            try { Save(merged, configPath); } catch { }
+            return merged;
         }
     }
 }
@@ -263,12 +317,18 @@ public sealed class LocalFilesPolicy
     {
         public LocalFilesScopeMode ScopeMode { get; }
         public string[] AllowedDirs { get; }
+        public string[] DisplayAllowedDirs { get; }
         public string[] BlockedDirs { get; }
 
-        public PolicyConfigSnapshot(LocalFilesScopeMode scopeMode, string[] allowedDirs, string[] blockedDirs)
+        public PolicyConfigSnapshot(
+            LocalFilesScopeMode scopeMode,
+            string[] allowedDirs,
+            string[] blockedDirs,
+            string[]? displayAllowedDirs = null)
         {
             ScopeMode = scopeMode;
             AllowedDirs = allowedDirs;
+            DisplayAllowedDirs = displayAllowedDirs ?? allowedDirs;
             BlockedDirs = blockedDirs;
         }
     }
@@ -320,7 +380,32 @@ public sealed class LocalFilesPolicy
         return new PolicyConfigSnapshot(
             cfg.ScopeMode,
             ExpandFolderList(cfg.AllowedFolders),
-            ExpandFolderList(cfg.BlockedFolders));
+            ExpandFolderList(cfg.BlockedFolders),
+            NormalizeDisplayFolderList(cfg.AllowedFolders));
+    }
+
+    private static string[] NormalizeDisplayFolderList(List<string>? folders)
+    {
+        if (folders == null || folders.Count == 0) return Array.Empty<string>();
+        string[] raw;
+        try { raw = folders.ToArray(); }
+        catch { try { raw = folders.ToArray(); } catch { return Array.Empty<string>(); } }
+        var list = new List<string>(raw.Length);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in raw)
+        {
+            var norm = NormalizeDir(item);
+            if (!string.IsNullOrEmpty(norm) && seen.Add(norm))
+                list.Add(norm);
+        }
+        return list.Count == 0 ? Array.Empty<string>() : list.ToArray();
+    }
+
+    private static string FormatFolderList(string[] dirs, int maxItems = 8)
+    {
+        if (dirs.Length == 0) return "";
+        if (dirs.Length <= maxItems) return string.Join(", ", dirs);
+        return string.Join(", ", dirs.Take(maxItems)) + $" (+{dirs.Length - maxItems} more)";
     }
 
     private static string[] ExpandFolderList(List<string>? folders)
@@ -515,7 +600,11 @@ public sealed class LocalFilesPolicy
 
         // 强制必须为驱动器盘符本地绝对路径（如 C:\...），禁止相对路径、盘符相对路径 C:foo、UNC 与设备路径
         if (!IsDriveLetterAbsolutePath(p))
+        {
+            if (configProvider().ScopeMode == LocalFilesScopeMode.AllowlistOnly)
+                return (null, "invalid_params", "path must be an absolute local path inside one of the user's allowed folders.");
             return (null, "invalid_params", $"path must be an absolute local path such as {HomeDirectory}\\Documents\\notes.txt (~ is the user's profile folder).");
+        }
 
         // 拒绝 NTFS Alternate Data Streams（盘符后的冒号）
         if (p[2..].Contains(':'))
@@ -683,7 +772,13 @@ public sealed class LocalFilesPolicy
             {
                 if (IsWithin(canonical, root)) return null;
             }
-            return ("permission_denied", "That path is outside the user's allowed folders in Muse.");
+            if (snap.DisplayAllowedDirs.Length == 0)
+            {
+                return ("permission_denied",
+                    "No folders are currently allowed in Muse allowlist mode. Add at least one allowed folder in Muse Local Files settings.");
+            }
+            return ("permission_denied",
+                $"That path is outside the user's allowed folders in Muse. Allowed folders: {FormatFolderList(snap.DisplayAllowedDirs)}");
         }
 
         // 默认 UserHomeWithDenylist：允许 HomeDirectory 以及用户额外授权的目录
@@ -696,7 +791,10 @@ public sealed class LocalFilesPolicy
             if (IsWithin(canonical, root)) return null;
         }
 
-        return ("permission_denied", $"That path is outside the user profile folder ({HomeDirectory}) and allowed folders.");
+        var extraHint = snap.DisplayAllowedDirs.Length > 0
+            ? $" Allowed folders: {FormatFolderList(snap.DisplayAllowedDirs)}"
+            : "";
+        return ("permission_denied", $"That path is outside the user profile folder ({HomeDirectory}) and allowed folders.{extraHint}");
     }
 
     /// <summary>

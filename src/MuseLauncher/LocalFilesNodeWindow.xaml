@@ -83,14 +83,16 @@
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                 <Border x:Name="StatusPill" CornerRadius="12" Padding="10,4" Margin="0,0,8,0" Background="#1D222B">
-                    <TextBlock x:Name="TvStatusBadge" Text="○ 未连接" FontSize="12" FontWeight="SemiBold" Foreground="#9CA3AF"/>
+                    <TextBlock x:Name="TvStatusBadge" Text="○ 0 个账号在线" FontSize="12" FontWeight="SemiBold" Foreground="#9CA3AF"/>
                 </Border>
-                <Button x:Name="BtnConnectToggle" Style="{StaticResource LfBtn}" Background="#3D7FFF" Foreground="White"
-                        Content="▶ 连接并注册 13 项文件工具" Click="OnConnectToggleClick"/>
+                <Button x:Name="BtnConnectAll" Style="{StaticResource LfBtn}" Background="#3D7FFF" Foreground="White"
+                        Margin="0,0,6,0" Content="⚡ 全部连接" Click="OnConnectAllClick"/>
+                <Button x:Name="BtnDisconnectAll" Style="{StaticResource LfBtn}" Background="#DC2626" Foreground="White"
+                        Visibility="Collapsed" Content="⏹ 全部断开" Click="OnDisconnectAllClick"/>
             </StackPanel>
             <StackPanel>
-                <TextBlock x:Name="TvTitle" Text="本地文件节点（Muse 6.20 原生协议）" FontSize="17" FontWeight="Bold"/>
-                <TextBlock x:Name="TvSubtitle" Text="通过 Noise XX 加密隧道向当前账号 Muse VM 注册原生 files.* 能力，无需插件与提示词注入"
+                <TextBlock x:Name="TvTitle" Text="本地文件节点（Muse 6.20 原生协议 · 支持多账号并行）" FontSize="17" FontWeight="Bold"/>
+                <TextBlock x:Name="TvSubtitle" Text="各账号通过独立 Noise XX 隧道与独立代理同时向 Muse VM 注册原生 files.* 能力"
                            FontSize="12" Foreground="#9CA3AF" Margin="0,2,0,0"/>
             </StackPanel>
         </DockPanel>
@@ -128,7 +130,7 @@
                 <Button x:Name="BtnRevokeTaskGrant" DockPanel.Dock="Right" Style="{StaticResource LfBtn}"
                         Padding="8,3" FontSize="11.5" Visibility="Collapsed"
                         Content="撤销本次任务放行" Click="OnRevokeTaskGrantClick"/>
-                <TextBlock x:Name="TvFooter" Text="就绪：打开 muse.ai 对话页捕获 VM 凭据后，点击右上角「连接并注册」即可让 Muse AI 直接读写授权目录。"
+                <TextBlock x:Name="TvFooter" Text="就绪：打开对应账号的 muse.ai 对话页捕获 VM 凭据后，可点击「⚡ 全部连接」或下方账号行的「▶ 连接」多号并行上线。"
                            FontSize="12" Foreground="#9CA3AF" TextWrapping="Wrap" VerticalAlignment="Center"/>
             </DockPanel>
         </Border>
@@ -138,6 +140,17 @@
             <!-- Tab 0: 权限与目录范围 -->
             <ScrollViewer x:Name="PanePolicy" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
+                    <Border x:Name="CardAccounts" CornerRadius="10" Padding="14" Margin="0,0,0,10" Background="#161920" BorderBrush="#262B36" BorderThickness="1">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,8">
+                                <TextBlock x:Name="TvAccountsSummary" DockPanel.Dock="Right" Text="支持多账号同时在线 · 切号不断连"
+                                           FontSize="11.5" Foreground="#9CA3AF" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="LblAccountsHeader" Text="多账号文件节点连接" FontSize="13.5" FontWeight="Bold" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <StackPanel x:Name="AccountsListPanel"/>
+                        </StackPanel>
+                    </Border>
+
                     <Border x:Name="CardPolicy" CornerRadius="10" Padding="14" Margin="0,0,0,10" Background="#161920" BorderBrush="#262B36" BorderThickness="1">
                         <StackPanel>
                             <TextBlock x:Name="LblPolicyHeader" Text="访问范围与审批策略" FontSize="13.5" FontWeight="Bold" Margin="0,0,0,10"/>
@@ -160,7 +173,7 @@
                                 <ComboBox x:Name="ApprovalModeCombo" Grid.Column="1" Style="{StaticResource LfCombo}" SelectionChanged="OnConfigChanged"/>
                             </Grid>
 
-                            <CheckBox x:Name="CbAutoConnect" Content="捕获到当前账号 VM 凭据后自动连接并注册本地文件节点"
+                            <CheckBox x:Name="CbAutoConnect" Content="各账号捕获到 VM 凭据后自动并行连接并注册本地文件节点"
                                       FontSize="12.5" Foreground="#D1D5DB" Margin="0,4,0,4" Checked="OnConfigChanged" Unchecked="OnConfigChanged"/>
                             <CheckBox x:Name="CbConfirmDelete" Content="即使在全自动模式下，永久删除 (files.delete) 仍需二次确认"
                                       FontSize="12.5" Foreground="#D1D5DB" Margin="0,2,0,0" Checked="OnConfigChanged" Unchecked="OnConfigChanged"/>

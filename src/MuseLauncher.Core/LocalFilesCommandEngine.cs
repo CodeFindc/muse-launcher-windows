@@ -73,9 +73,32 @@ public sealed class LocalFilesCommandEngine
     /// 构造与 Muse_6.20.0.0-Windows 完全字节对齐的 capabilities.device_commands 注册描述
     /// （NodeArgType 整数编码：1=String, 2=Integer, 4=Boolean，timeout_ms=120000）。
     /// </summary>
-    public static JsonObject BuildOfficialDeviceCommandsJson(string? customHomeHint = null)
+    public static JsonObject BuildOfficialDeviceCommandsJson(
+        string? customHomeHint = null,
+        bool allowlistOnly = false,
+        IReadOnlyList<string>? allowedFolders = null)
     {
-        var homeHint = string.IsNullOrWhiteSpace(customHomeHint) ? @"C:\Users\name" : customHomeHint.TrimEnd('\\');
+        var homeHint = string.IsNullOrWhiteSpace(customHomeHint) ? @"C:\Users\name" : customHomeHint.Trim().TrimEnd('\\', '/');
+        var allCleanAllowed = allowedFolders?
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(x => { var t = x.Trim().Replace('/', '\\'); return t.Length > 3 ? t.TrimEnd('\\') : t; })
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray() ?? Array.Empty<string>();
+        var shownAllowed = allCleanAllowed.Take(8).ToArray();
+        var allowedListText = allCleanAllowed.Length > shownAllowed.Length
+            ? string.Join(", ", shownAllowed) + $" (+{allCleanAllowed.Length - shownAllowed.Length} more)"
+            : string.Join(", ", shownAllowed);
+        var primaryRoot = allowlistOnly
+            ? (shownAllowed.Length > 0 ? shownAllowed[0] : "<allowed-folder>")
+            : homeHint;
+        var primaryPrefix = primaryRoot.EndsWith('\\') ? primaryRoot : (primaryRoot + "\\");
+        var scopeHint = allowlistOnly
+            ? (shownAllowed.Length > 0
+                ? $"Allowlist mode is active; ONLY paths inside these allowed folders are accessible: {allowedListText}. Start from {shownAllowed[0]} (do not use ~ unless it is inside an allowed folder)."
+                : "Allowlist mode is active, but no allowed folders are configured yet. Ask the user to add an allowed folder in Muse Local Files settings.")
+            : (shownAllowed.Length > 0
+                ? $"~ is the user's profile folder ({homeHint}). Additional allowed folders: {allowedListText}."
+                : "~ is the user's profile folder.");
         var cmds = new JsonObject();
 
         JsonObject Arg(int type, string desc) => new()
@@ -93,11 +116,12 @@ public sealed class LocalFilesCommandEngine
             ["timeout_ms"] = 120_000,
         };
 
+        var listExample = allowlistOnly ? primaryRoot : $"{homeHint}\\Downloads";
         cmds["files.list"] = Cmd(
             "List one folder on this PC. Accepts only path, sort, limit and offset; any other argument is rejected. For filters or recursion, call files.search instead. Defaults to size_desc and limit=20; an unknown sort falls back to size_desc. Hidden and dot-named files, credential folders, other apps' private data, the Recycle Bin, Windows, folders the user blocked and cloud-only files are left out. Returns {path, sort, offset, total_count, match_count, scanned_count, truncated, partial, partial_reason?, permission_denied?, next_offset?, entries:[{name, path, size_bytes, modified_at, created_at?, is_directory}]}; pass next_offset as offset with the same path and sort for the next page.",
             new JsonObject
             {
-                ["path"] = Arg(1, $"Absolute folder path on this PC, such as {homeHint}\\Downloads. ~ is the user's profile folder. Credential folders, other apps' private data, the Recycle Bin and folders the user blocked are refused."),
+                ["path"] = Arg(1, $"Absolute folder path on this PC, such as {listExample}. {scopeHint} Credential folders, other apps' private data, the Recycle Bin and folders the user blocked are refused."),
             },
             new JsonObject
             {
@@ -110,7 +134,7 @@ public sealed class LocalFilesCommandEngine
             "Find or list files and folders on this PC. Omit query to match all names; use recursive=false to list one folder. Combine filters with AND. Searches names and metadata, not contents. Hidden and dot-named files, credential folders, other apps' private data, the Recycle Bin, Windows, folders the user blocked and links to other folders are skipped. Scans stop at 100000 entries or 6 seconds and keep the best 1000 matches by sort. Returns {path, query, recursive, sort, offset, next_offset?, total_count, match_count, scanned_count, truncated, partial, partial_reason?, permission_denied?, entries:[{name, path, size_bytes, modified_at, created_at?, is_directory}]}.",
             new JsonObject
             {
-                ["path"] = Arg(1, "Absolute folder on this PC; ~ is the user's profile folder."),
+                ["path"] = Arg(1, $"Absolute folder on this PC, such as {primaryRoot}. {scopeHint}"),
             },
             new JsonObject
             {
@@ -133,7 +157,7 @@ public sealed class LocalFilesCommandEngine
             "Read UTF-8 or UTF-16 text from a file on this PC; credential files are refused. Returns {ok, path, content, start_line, line_count, total_lines, truncated, next_offset?, truncated_reason?, upload_hint?, eof, size_bytes}. PNG, JPEG, GIF and WebP images up to 3 MB come back as an attached file instead of content, with mime_type and size_bytes. Use files.upload for other binaries and files over 50 MB.",
             new JsonObject
             {
-                ["path"] = Arg(1, $"Absolute file path on this PC, such as {homeHint}\\notes.txt. ~ is the user's profile folder."),
+                ["path"] = Arg(1, $"Absolute file path on this PC, such as {primaryPrefix}notes.txt. {scopeHint}"),
             },
             new JsonObject
             {
@@ -141,11 +165,12 @@ public sealed class LocalFilesCommandEngine
                 ["limit"] = Arg(2, "Most lines to return (default 2000). The response is also size-capped."),
             });
 
+        var writeExample = allowlistOnly ? $"{primaryPrefix}notes.txt" : $"{homeHint}\\Documents\\notes.txt";
         cmds["files.write"] = Cmd(
             "Create or overwrite a file on this PC. Pass exactly one of content (UTF-8 text, up to 10 MB) or vm_path (a file on the connected VM, copied byte for byte up to 50 MB). The parent folder must exist; use files.mkdir first. Returns {ok, path, bytes_written}, and vm_path for a file from the VM.",
             new JsonObject
             {
-                ["path"] = Arg(1, $"Absolute file path to write, such as {homeHint}\\Documents\\notes.txt. ~ is the user's profile folder."),
+                ["path"] = Arg(1, $"Absolute file path to write, such as {writeExample}. {scopeHint}"),
             },
             new JsonObject
             {
@@ -157,7 +182,7 @@ public sealed class LocalFilesCommandEngine
             "Replace exactly one text snippet in an existing file on this PC in place. Copy old_text verbatim from files.read; zero or multiple matches are refused. Keeps encoding and line endings. Returns {ok, path, bytes_written, replacements}.",
             new JsonObject
             {
-                ["path"] = Arg(1, "Absolute path of the existing file to edit. ~ is the user's profile folder."),
+                ["path"] = Arg(1, $"Absolute path of the existing file to edit. {scopeHint}"),
                 ["old_text"] = Arg(1, "The exact text to find, copied verbatim from the file. Must match exactly one place."),
                 ["new_text"] = Arg(1, "The replacement text. Use an empty string to delete the matched text."),
             },
@@ -167,7 +192,7 @@ public sealed class LocalFilesCommandEngine
             "Create a folder on this PC. Returns {ok, path}.",
             new JsonObject
             {
-                ["path"] = Arg(1, "Absolute folder path to create. ~ is the user's profile folder."),
+                ["path"] = Arg(1, $"Absolute folder path to create. {scopeHint}"),
             },
             new JsonObject
             {
@@ -178,8 +203,8 @@ public sealed class LocalFilesCommandEngine
             "Move or rename a file or folder on this PC; the source disappears. The destination must not exist. Returns {ok, from_path, to_path}.",
             new JsonObject
             {
-                ["from_path"] = Arg(1, "Absolute path of the existing file or folder to move. ~ is the user's profile folder."),
-                ["to_path"] = Arg(1, "Absolute destination path. ~ is the user's profile folder. Must not already exist."),
+                ["from_path"] = Arg(1, $"Absolute path of the existing file or folder to move. {scopeHint}"),
+                ["to_path"] = Arg(1, $"Absolute destination path. {scopeHint} Must not already exist."),
             },
             new JsonObject());
 
@@ -187,8 +212,8 @@ public sealed class LocalFilesCommandEngine
             "Copy a file or folder on this PC byte for byte, leaving the source unchanged. The destination must not exist. Refuses copies over 2 GiB or 50,000 items. Returns {ok, from_path, to_path}.",
             new JsonObject
             {
-                ["from_path"] = Arg(1, "Absolute path of the existing file or folder to copy. ~ is the user's profile folder."),
-                ["to_path"] = Arg(1, "Absolute destination path. ~ is the user's profile folder. Must not already exist."),
+                ["from_path"] = Arg(1, $"Absolute path of the existing file or folder to copy. {scopeHint}"),
+                ["to_path"] = Arg(1, $"Absolute destination path. {scopeHint} Must not already exist."),
             },
             new JsonObject());
 
@@ -196,7 +221,7 @@ public sealed class LocalFilesCommandEngine
             "Move files or folders on this PC to a recoverable trash folder. Returns {ok, permanent, requested_count, removed_count, failed_count, permission_denied_paths?, duplicates_ignored?, results:[{path, status, trashed_path?, message?}]}. files.restore puts an item back.",
             new JsonObject
             {
-                ["paths_json"] = Arg(1, "JSON array string of 1+ absolute paths to move to trash. At most 4 KiB of UTF-8 text."),
+                ["paths_json"] = Arg(1, $"JSON array string of 1+ absolute paths to move to trash. At most 4 KiB of UTF-8 text. {scopeHint}"),
             },
             new JsonObject());
 
@@ -204,7 +229,7 @@ public sealed class LocalFilesCommandEngine
             "Permanently delete PC files or folders; cannot be undone. Prefer files.trash unless permanent deletion is explicitly requested. Returns {ok, permanent, requested_count, removed_count, failed_count, permission_denied_paths?, duplicates_ignored?, results:[{path, status, message?}]}.",
             new JsonObject
             {
-                ["paths_json"] = Arg(1, "JSON array string of 1+ absolute paths to permanently delete. At most 4 KiB of UTF-8 text."),
+                ["paths_json"] = Arg(1, $"JSON array string of 1+ absolute paths to permanently delete. At most 4 KiB of UTF-8 text. {scopeHint}"),
             },
             new JsonObject());
 
@@ -212,7 +237,7 @@ public sealed class LocalFilesCommandEngine
             "Put a file or folder that files.trash moved since Muse started back to the path it was deleted from. Refuses when something is at that path again. Returns {ok, path}.",
             new JsonObject
             {
-                ["path"] = Arg(1, "The absolute path the item was deleted from, as files.trash reported it. ~ is the user's profile folder."),
+                ["path"] = Arg(1, $"The absolute path the item was deleted from, as files.trash reported it. {scopeHint}"),
             },
             new JsonObject());
 
@@ -220,16 +245,17 @@ public sealed class LocalFilesCommandEngine
             "Copy a complete regular file on this PC, up to 50 MB, to the connected VM. Returns {ok, path, uploaded_path, size_bytes}; uploaded_path is a unique uploads/ path relative to the VM home.",
             new JsonObject
             {
-                ["path"] = Arg(1, "Absolute path of the file on this PC. ~ is the user's profile folder."),
+                ["path"] = Arg(1, $"Absolute path of the file on this PC. {scopeHint}"),
             },
             new JsonObject());
 
+        var downloadExample = allowlistOnly ? $"{primaryPrefix}report.pdf" : $"{homeHint}\\Downloads\\report.pdf";
         cmds["files.download"] = Cmd(
             "Save a file from the connected VM, up to 50 MB, to a new path on this PC. Never overwrites: the destination must not exist. Programs and scripts (.exe, .msi, .bat, .ps1, .js, etc.) are refused. Returns {ok, vm_path, path, size_bytes, quarantined}.",
             new JsonObject
             {
                 ["vm_path"] = Arg(1, "The file's path on the VM, relative to the VM home, such as outputs/report.pdf."),
-                ["path"] = Arg(1, $"Absolute destination path on this PC, such as {homeHint}\\Downloads\\report.pdf. Must not exist."),
+                ["path"] = Arg(1, $"Absolute destination path on this PC, such as {downloadExample}. {scopeHint} Must not exist."),
             },
             new JsonObject());
 

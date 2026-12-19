@@ -149,6 +149,11 @@
                     </Grid>
 
                     <StackPanel DockPanel.Dock="Bottom" Margin="0,0,0,8">
+                        <Button x:Name="BtnRailQuickUpload" Style="{StaticResource IconButton}"
+                                ToolTip="附件上传浮条 (Ctrl+Shift+U) · 右键打开文件管理"
+                                Click="OnRailQuickUploadClick" MouseRightButtonUp="OnRailQuickUploadRightClick">
+                            <TextBlock x:Name="IconRailQuickUpload" Text="&#xE898;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>
+                        </Button>
                         <Button x:Name="BtnRailLocalFiles" Style="{StaticResource IconButton}"
                                 ToolTip="本地文件节点（Muse 6.20 原生 files.* 协议）" Click="OnRailLocalFilesClick">
                             <TextBlock x:Name="IconRailLocalFiles" Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>

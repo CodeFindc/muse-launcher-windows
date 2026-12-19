@@ -148,7 +148,23 @@ public class MuseFilesNodeTest : IDisposable
         Directory.CreateDirectory(allowedDir);
         config.AllowedFolders.Add(allowedDir);
         Assert.Null(policy.ValidatePath(Path.Combine(allowedDir, "ok.txt")).ErrorCode);
-        Assert.Equal("permission_denied", policy.ValidatePath(Path.Combine(homeDir, "other.txt")).ErrorCode);
+        var outsideRes = policy.ValidatePath(Path.Combine(homeDir, "other.txt"));
+        Assert.Equal("permission_denied", outsideRes.ErrorCode);
+        Assert.Contains(allowedDir, outsideRes.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+
+        // 严格白名单模式下注册 capabilities 必须告知 Muse AI 仅允许的授权目录路径
+        var allowCaps = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
+            "cid-allow", "Windows PC", MuseNodeProtocol.PlatformWindows, MuseNodeProtocol.ClientVersion,
+            homeDir, allowlistOnly: true, allowedFolders: new[] { allowedDir });
+        var allowListDesc = allowCaps["capabilities"]!["device_commands"]!["files.list"]!["required"]!["path"]!["description"]!.GetValue<string>();
+        Assert.Contains("Allowlist mode is active", allowListDesc);
+        Assert.Contains(allowedDir, allowListDesc);
+
+        // 空白名单必须给出明确配置指引
+        config.AllowedFolders.Clear();
+        var emptyAllowRes = policy.ValidatePath(Path.Combine(homeDir, "other.txt"));
+        Assert.Equal("permission_denied", emptyAllowRes.ErrorCode);
+        Assert.Contains("No folders are currently allowed", emptyAllowRes.ErrorMessage);
     }
 
     [Fact]
@@ -519,5 +535,89 @@ public class MuseFilesNodeTest : IDisposable
         var cp = await engine.ExecuteAsync("files.copy", new JsonObject { ["from_path"] = srcFile, ["to_path"] = dstFile }, null);
         Assert.False(cp.Ok);
         Assert.Equal("keep-old-data", File.ReadAllText(dstFile));
+    }
+
+    [Fact]
+    public async Task MuseFilesNodePool_SupportsSimultaneousMultiAccountLifecycleAndIsolation()
+    {
+        await using var pool = new MuseFilesNodePool(() => config, engine);
+        var stateEvents = new List<(long AccountId, MuseNodeConnectionState State)>();
+        pool.AccountStateChanged += (aid, st, _) =>
+        {
+            lock (stateEvents) stateEvents.Add((aid, st));
+        };
+
+        var ep1 = new MuseNodeEndpointConfig(101, "Account-US", "cid-101", "https://127.0.0.1:1/", "vm-101", "jwt-101", "", "ua1", "socks5://127.0.0.1:1", "en-US", "Windows PC (DESKTOP-AAAA1111)");
+        var ep2 = new MuseNodeEndpointConfig(202, "Account-JP", "cid-202", "https://127.0.0.1:1/", "vm-202", "jwt-202", "", "ua2", "socks5://127.0.0.1:2", "ja-JP", "Windows PC (DESKTOP-BBBB2222)");
+
+        // P0-#4 & P0-#3: canStart 返回 false 时绝不启动连接，也绝不杀掉已活跃的新代数连接
+        await pool.StartAccountAsync(ep1, canStart: () => false);
+        Assert.Equal(MuseNodeConnectionState.Stopped, pool.GetState(101));
+
+        await Task.WhenAll(pool.StartAccountAsync(ep1), pool.StartAccountAsync(ep2));
+        Assert.True(pool.IsAccountActive(101));
+        await pool.StartAccountAsync(ep1, canStart: () => false);
+        Assert.True(pool.IsAccountActive(101));
+        var c1 = pool.GetClient(101);
+        var c2 = pool.GetClient(202);
+        Assert.NotNull(c1);
+        Assert.NotNull(c2);
+        Assert.NotSame(c1, c2);
+        Assert.Equal("socks5://127.0.0.1:1", pool.GetActiveProxy(101));
+        Assert.Equal("socks5://127.0.0.1:2", pool.GetActiveProxy(202));
+        Assert.Contains(101L, pool.GetTrackedAccountIds());
+        Assert.Contains(202L, pool.GetTrackedAccountIds());
+
+        // 停止并移除账号 101 必须永久退休其客户端（防止迟到 StartAsync 制造僵尸连接），且绝不影响账号 202
+        await pool.StopAccountAsync(101, remove: true);
+        Assert.True(c1!.IsRetired);
+        await c1.StartAsync(ep1);
+        Assert.Equal(MuseNodeConnectionState.Stopped, c1.State);
+        Assert.Null(pool.GetClient(101));
+        Assert.NotNull(pool.GetClient(202));
+        Assert.Equal("socks5://127.0.0.1:2", pool.GetActiveProxy(202));
+
+        // DisposeAsync 后拒绝新增连接，彻底消除关闭竞态僵尸客户端
+        await pool.DisposeAsync();
+        Assert.True(c2!.IsRetired);
+        Assert.Empty(pool.GetTrackedAccountIds());
+        Assert.Equal(0, pool.ActiveCount);
+        await pool.StartAccountAsync(ep1);
+        Assert.Empty(pool.GetTrackedAccountIds());
+        lock (stateEvents)
+        {
+            Assert.True(stateEvents.Any(e => e.AccountId == 101) && stateEvents.Any(e => e.AccountId == 202));
+        }
+
+        // P0-#5 & P1-#10: 使用临时配置文件隔离单测（绝不污染 %LOCALAPPDATA%），验证原子合并与 2 参幂等
+        var tempCfgPath = Path.Combine(tempRoot, "isolated_local_files_node.json");
+        var liveCfg = new LocalFilesNodeConfig { ScopeMode = LocalFilesScopeMode.UserHomeWithDenylist };
+        var id1 = LocalFilesConfigStore.GetOrCreateClientId(() => liveCfg, next => liveCfg = next, 9001, tempCfgPath);
+        var tightened = liveCfg.Clone();
+        tightened.ScopeMode = LocalFilesScopeMode.AllowlistOnly;
+        tightened.BlockedFolders.Add(@"C:\Secrets");
+        tightened.AccountClientIds.Clear(); // 模拟 UI 侧旧快照缺少后台刚生成的 AccountClientIds
+        LocalFilesConfigStore.SavePolicyPreservingClientIds(tightened, () => liveCfg, next => liveCfg = next, tempCfgPath);
+        Assert.Equal(LocalFilesScopeMode.AllowlistOnly, liveCfg.ScopeMode);
+        Assert.Contains(@"C:\Secrets", liveCfg.BlockedFolders);
+        Assert.Equal(id1, liveCfg.AccountClientIds["9001"]);
+        // 兼容重载在同对象上连续调用必须幂等
+        var id2a = LocalFilesConfigStore.GetOrCreateClientId(liveCfg, 9002, tempCfgPath);
+        var id2b = LocalFilesConfigStore.GetOrCreateClientId(liveCfg, 9002, tempCfgPath);
+        Assert.Equal(id2a, id2b);
+
+        // P1-#7 & P2: 白名单模式全部 13 项工具绝不泄露真实 homeDir，超 8 目录显示 (+N more)
+        var emptyAllowCmds = LocalFilesCommandEngine.BuildOfficialDeviceCommandsJson(@"C:\Users\SecretAlice", allowlistOnly: true, allowedFolders: Array.Empty<string>());
+        Assert.DoesNotContain("SecretAlice", emptyAllowCmds.ToJsonString());
+        var tenFolders = Enumerable.Range(1, 10).Select(i => $@"D:\Work\Dir{i}/").ToArray();
+        var manyCmds = LocalFilesCommandEngine.BuildOfficialDeviceCommandsJson(@"C:\Users\SecretAlice", allowlistOnly: true, allowedFolders: tenFolders);
+        var manyJson = manyCmds.ToJsonString();
+        var manyListDesc = manyCmds["files.list"]!["required"]!["path"]!["description"]!.GetValue<string>();
+        Assert.DoesNotContain("SecretAlice", manyJson);
+        Assert.Contains("(+2 more)", manyListDesc);
+        foreach (var cmdName in LocalFilesCommandEngine.AllCommandNames)
+        {
+            Assert.Contains("Allowlist mode is active", manyCmds[cmdName]!.ToJsonString());
+        }
     }
 }

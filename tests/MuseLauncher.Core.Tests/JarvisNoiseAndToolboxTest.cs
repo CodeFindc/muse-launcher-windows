@@ -230,6 +230,11 @@ public class JarvisNoiseAndToolboxTest : IDisposable
         Assert.Contains("vm_auth_token", js);
         Assert.Contains("/hatch/fetch_vms?notary_token=true", js);
         Assert.DoesNotContain("window.__museJarvisApplySavedState", js);
+        // 悬浮上传条默认隐藏，仅按需或存在待发附件时展示
+        Assert.Contains("barOpen:false", js);
+        Assert.Contains("window.__museJarvisToggleUploadBar", js);
+        Assert.Contains("window.__museJarvisSetUploadBarOpen", js);
+        Assert.DoesNotContain("hiddenChatUi:false", js);
     }
 
     [Fact]

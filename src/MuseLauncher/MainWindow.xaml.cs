@@ -291,6 +291,7 @@ public partial class MainWindow : Window
         IconDrawerTheme.Text = isDarkTheme ? "\uE706" : "\uE708";
         IconRailExpand.Foreground = palette.SecondaryText;
         IconRailTasks.Foreground = palette.SecondaryText;
+        IconRailQuickUpload.Foreground = palette.SecondaryText;
         IconRailLocalFiles.Foreground = palette.SecondaryText;
         IconRailLocalBrowser.Foreground = palette.SecondaryText;
         IconRailToolbox.Foreground = palette.SecondaryText;
@@ -755,6 +756,8 @@ public partial class MainWindow : Window
         }
         if (rebuiltCurrent && !closing && current > 0 && store.GetCurrentId() == current)
             await SwitchTo(current, animate: true);
+        if (!closing)
+            _ = RestartActiveFilesNodesForFingerprintAsync();
     }
 
     private void OpenSubscriptionsDialog()
@@ -1383,6 +1386,7 @@ public partial class MainWindow : Window
         try { store.Rename(id, LimitText(name, 16)); }
         catch (Exception ex) { ReportOperationFailure(Strings.ToastRenameFailed, ex); }
         RenderAccounts();
+        localFilesNodeWindow?.SyncActiveAccountHeader();
     }
 
     private static string LimitText(string value, int count)
@@ -1405,24 +1409,33 @@ public partial class MainWindow : Window
                 viewState.Clear();
                 RefreshVisibleState();
             }
-            await sessions.InvalidateAsync(id);
-            LocalBrowserCatalog.CloseLaunchedBrowsersForAccount(id);
-            localBrowserWindow?.OnAccountInvalidated(id);
-            await RestartOrStopFilesNodeForProxyOrAccountChangeAsync(id, deleted: true);
-            // 落盘成功后才删目录，保存失败不会留下“账号仍在、登录数据已删”的状态。
-            store.Remove(id);
-            AvatarStore.DeleteImage(existing.AvatarImage);
-            AvatarStore.DeleteMuseAvatar(existing.Id);
-            jarvisStore?.Clear(id);
-            taskBoard.RemoveByAccount(id);
-            mergedPools?.RemoveDeletedAccount(id, existing.Name);
-            SyncCurrentHostPoolHistory();
-            recoveryAttempts.Remove(id);
-            editId = confirmDelId = -1;
-            RenderAccounts();
-            RenderTaskBoard();
-            var removed = await DeleteProfileDirectoryAsync(ProfilePath(id));
-            Toast(removed ? Strings.ToastDeleted : Strings.ToastDeleteDirBusy);
+            BeginAccountDeletingForFilesNode(id);
+            try
+            {
+                await sessions.InvalidateAsync(id);
+                LocalBrowserCatalog.CloseLaunchedBrowsersForAccount(id);
+                localBrowserWindow?.OnAccountInvalidated(id);
+                await RestartOrStopFilesNodeForProxyOrAccountChangeAsync(id, deleted: true);
+                // 落盘成功后才删目录，保存失败不会留下“账号仍在、登录数据已删”的状态。
+                store.Remove(id);
+                AvatarStore.DeleteImage(existing.AvatarImage);
+                AvatarStore.DeleteMuseAvatar(existing.Id);
+                jarvisStore?.Clear(id);
+                taskBoard.RemoveByAccount(id);
+                mergedPools?.RemoveDeletedAccount(id, existing.Name);
+                SyncCurrentHostPoolHistory();
+                recoveryAttempts.Remove(id);
+                editId = confirmDelId = -1;
+                RenderAccounts();
+                RenderTaskBoard();
+                localFilesNodeWindow?.SyncActiveAccountHeader();
+                var removed = await DeleteProfileDirectoryAsync(ProfilePath(id));
+                Toast(removed ? Strings.ToastDeleted : Strings.ToastDeleteDirBusy);
+            }
+            finally
+            {
+                EndAccountDeletingForFilesNode(id);
+            }
         }
         catch (Exception ex) { ReportOperationFailure(Strings.ToastDeleteIncomplete, ex); }
         finally { changingAccounts.Remove(id); }
@@ -1839,6 +1852,7 @@ public partial class MainWindow : Window
             var window = new AccountConfigWindow(account, updated => store.Update(updated), avatarDirectory, palette, store) { Owner = this };
             window.ShowDialog();
             RenderAccounts();
+            localFilesNodeWindow?.SyncActiveAccountHeader();
             if (!window.Saved || !window.ProxyChanged) return;
             await ApplySavedConfigurationAsync(id);
         }
@@ -1927,6 +1941,11 @@ public partial class MainWindow : Window
         {
             if (sidebarHidden) OpenDrawer();
             else HideSidebar();
+            e.Handled = true;
+        }
+        else if (key == Key.U && e.KeyboardDevice.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            OnRailQuickUploadClick(this, new RoutedEventArgs());
             e.Handled = true;
         }
         else if (key == Key.F11) { SetFullscreen(!fullscreen); e.Handled = true; }

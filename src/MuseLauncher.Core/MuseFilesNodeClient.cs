@@ -114,7 +114,9 @@ public static class MuseNodeProtocol
         string displayName,
         string platform = PlatformWindows,
         string version = ClientVersion,
-        string? homeHint = null)
+        string? homeHint = null,
+        bool allowlistOnly = false,
+        IReadOnlyList<string>? allowedFolders = null)
     {
         return new JsonObject
         {
@@ -133,7 +135,7 @@ public static class MuseNodeProtocol
             ["capabilities"] = new JsonObject
             {
                 ["data_sources"] = new JsonObject(),
-                ["device_commands"] = LocalFilesCommandEngine.BuildOfficialDeviceCommandsJson(homeHint),
+                ["device_commands"] = LocalFilesCommandEngine.BuildOfficialDeviceCommandsJson(homeHint, allowlistOnly, allowedFolders),
                 ["hatch_app_commands"] = new JsonObject(),
             },
         };
@@ -408,7 +410,8 @@ public sealed record MuseNodeEndpointConfig(
     string NotaryToken,
     string UserAgent,
     string RawProxy,
-    string AcceptLanguage);
+    string AcceptLanguage,
+    string DisplayName = "");
 
 /// <summary>
 /// Windows 端原生 Muse 文件节点常驻客户端（复刻 Muse.Core.Node.NodeClient + NodeSupervisor）：
@@ -427,9 +430,12 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
     private readonly LocalFilesCommandEngine engine;
     private readonly object stateLock = new();
     private readonly SemaphoreSlim lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim reregisterGate = new(1, 1);
     private readonly HashSet<string> seenInvokeIds = new(StringComparer.Ordinal);
     private readonly Queue<string> seenInvokeOrder = new();
     private readonly List<LocalFileAuditEntry> auditLog = new();
+    private volatile bool retired;
+    private volatile bool pendingReregister;
 
     /// <summary>
     /// 每会话引用计数跟踪器：锁内先校验未停止再原子递增计数，确保 StopCoreAsync 绝不在任一监控协程或在途
@@ -499,18 +505,24 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
     private long subscribeStreamId;
     private int inFlightCount;
     private long sessionGeneration;
+    private int stateCode = (int)MuseNodeConnectionState.Stopped;
+    private int invocationsServed;
     private DateTimeOffset taskGrantUntilUtc = DateTimeOffset.MinValue;
     private MuseNodeEndpointConfig? currentEndpoint;
 
-    public MuseNodeConnectionState State { get; private set; } = MuseNodeConnectionState.Stopped;
+    public MuseNodeConnectionState State => (MuseNodeConnectionState)Volatile.Read(ref stateCode);
     public string StatusMessage { get; private set; } = "未连接";
     public int RegisteredCommandCount { get; private set; }
-    public int InvocationsServed { get; private set; }
+    public int InvocationsServed => Volatile.Read(ref invocationsServed);
+    public long ActiveAccountId => currentEndpoint?.AccountId ?? -1;
+    public string ActiveAccountName => currentEndpoint?.AccountName ?? "";
+    public string ActiveProxy => currentEndpoint?.RawProxy ?? "";
     public string ActiveClientId => currentEndpoint?.ClientId ?? "";
     public LocalFilesCommandEngine Engine => engine;
 
     public event Action<MuseNodeConnectionState, string>? StateChanged;
     public event Action<LocalFileAuditEntry>? AuditLogged;
+    public event Action? TaskGrantChanged;
 
     /// <summary>当需要人工审批写/删等操作时由 UI 注入异步审批器；未注入时默认拒绝需审批的操作。</summary>
     public Func<LocalFileApprovalRequest, CancellationToken, Task<LocalFileApprovalDecision>>? ApprovalHandler { get; set; }
@@ -533,7 +545,13 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
 
     public void RevokeTaskGrant()
     {
-        lock (stateLock) taskGrantUntilUtc = DateTimeOffset.MinValue;
+        bool had;
+        lock (stateLock)
+        {
+            had = DateTimeOffset.UtcNow < taskGrantUntilUtc;
+            taskGrantUntilUtc = DateTimeOffset.MinValue;
+        }
+        if (had) TaskGrantChanged?.Invoke();
     }
 
     public bool IsTaskGrantActive
@@ -541,21 +559,32 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         get { lock (stateLock) return DateTimeOffset.UtcNow < taskGrantUntilUtc; }
     }
 
+    public bool IsRetired => retired;
+
     public async Task StartAsync(
         MuseNodeEndpointConfig endpoint,
-        Func<CancellationToken, Task<MuseNodeEndpointConfig?>>? endpointRefresher = null)
+        Func<CancellationToken, Task<MuseNodeEndpointConfig?>>? endpointRefresher = null,
+        Func<bool>? canStart = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
+        // 获取锁前快速剪枝，避免迟到旧代数请求排队拖慢新连接
+        if (retired || (canStart != null && !canStart())) return;
         await lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            // 进入 lifecycleGate 后、StopCoreAsync() 之前必先验 canStart，杜绝旧代数请求把新代数活跃连接杀掉
+            if (retired || (canStart != null && !canStart())) return;
             await StopCoreAsync().ConfigureAwait(false);
+            // StopCoreAsync 最长等待 3s，返回后再次复验 retired 与调用方最新 epoch/ForceProxy/代理一致性
+            if (retired || (canStart != null && !canStart()))
+                return;
             if (string.IsNullOrWhiteSpace(endpoint.VmId) || string.IsNullOrWhiteSpace(endpoint.Jwt))
             {
                 SetState(MuseNodeConnectionState.Failed, "当前账号尚未捕获到 Muse VM 凭据（请在主窗口打开对话页等待就绪）");
                 return;
             }
             RevokeTaskGrant();
+            pendingReregister = false;
             currentEndpoint = endpoint;
             var myGen = Interlocked.Increment(ref sessionGeneration);
             var tracker = new SessionTracker();
@@ -571,6 +600,21 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
 
     public async Task StopAsync()
     {
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            lifecycleGate.Release();
+        }
+    }
+
+    /// <summary>停机并永久标记退休：阻止任何迟到竞态的 StartAsync 在已被移出连接池的孤立客户端上启动僵尸监督循环。</summary>
+    public async Task StopAndRetireAsync()
+    {
+        retired = true;
         await lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -605,6 +649,66 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         SetState(MuseNodeConnectionState.Stopped, "已停止本地文件节点");
     }
 
+    private static string ResolveDisplayName(MuseNodeEndpointConfig ep)
+        => !string.IsNullOrWhiteSpace(ep.DisplayName) ? ep.DisplayName.Trim() : $"Windows PC ({Environment.MachineName})";
+
+    /// <summary>串行重推 capabilities（Connecting/Reconnecting 期间自动暂存待注册后补发；内置 15s 超时上限与全异常兜底）。</summary>
+    public async Task<bool> ReregisterCapabilitiesAsync(CancellationToken ct = default, int staggerDelayMs = 0)
+    {
+        if (retired) return false;
+        var st = State;
+        if (st is MuseNodeConnectionState.Connecting or MuseNodeConnectionState.Reconnecting)
+        {
+            pendingReregister = true;
+            return false;
+        }
+        if (st != MuseNodeConnectionState.Registered) return false;
+        if (staggerDelayMs > 0)
+        {
+            try { await Task.Delay(staggerDelayMs, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return false; }
+        }
+
+        var entered = false;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+        try
+        {
+            await reregisterGate.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            entered = true;
+            if (retired || State != MuseNodeConnectionState.Registered) return false;
+            var noise = activeNoise;
+            var ep = currentEndpoint;
+            if (noise == null || ep == null) return false;
+            pendingReregister = false;
+            var snap = engine.Policy.CaptureSnapshot();
+            var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
+                ep.ClientId,
+                ResolveDisplayName(ep),
+                MuseNodeProtocol.PlatformWindows,
+                MuseNodeProtocol.ClientVersion,
+                engine.Policy.HomeDirectory,
+                snap.ScopeMode == LocalFilesScopeMode.AllowlistOnly,
+                snap.DisplayAllowedDirs);
+            var resp = await noise.RequestOnOpenAsync(
+                "POST",
+                MuseNodeProtocol.PathRegisterCapabilities,
+                "application/json",
+                Encoding.UTF8.GetBytes(regPayload.ToJsonString()),
+                timeoutCts.Token,
+                allowReconnect: false).ConfigureAwait(false);
+            return resp.Ok;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (entered) reregisterGate.Release();
+        }
+    }
+
     private async Task SupervisorLoopAsync(
         MuseNodeEndpointConfig initialEp,
         Func<CancellationToken, Task<MuseNodeEndpointConfig?>>? endpointRefresher,
@@ -627,6 +731,9 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                         if (ct.IsCancellationRequested || Volatile.Read(ref sessionGeneration) != myGen) return;
                         if (refreshed == null || string.IsNullOrWhiteSpace(refreshed.VmId) || string.IsNullOrWhiteSpace(refreshed.Jwt))
                         {
+                            currentEndpoint = null;
+                            RegisteredCommandCount = 0;
+                            RevokeTaskGrant();
                             SetState(MuseNodeConnectionState.Stopped, "账号凭据或代理策略已变化，已停止本地文件节点自动重连");
                             return;
                         }
@@ -639,7 +746,12 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                     if (outcome == SessionEndReason.Unpaired)
                     {
                         if (Volatile.Read(ref sessionGeneration) == myGen)
+                        {
+                            currentEndpoint = null;
+                            RegisteredCommandCount = 0;
+                            RevokeTaskGrant();
                             SetState(MuseNodeConnectionState.Unpaired, "服务端已移除此节点配对，需重新手动连接");
+                        }
                         return;
                     }
                     if (ct.IsCancellationRequested || Volatile.Read(ref sessionGeneration) != myGen) return;
@@ -743,21 +855,34 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             }
             subscribeStreamId = sid;
 
-            // 2. POST /client/register-capabilities 注册全部 13 项 files.* 工具
-            var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
-                ep.ClientId,
-                $"Windows PC ({Environment.MachineName})",
-                MuseNodeProtocol.PlatformWindows,
-                MuseNodeProtocol.ClientVersion,
-                engine.Policy.HomeDirectory);
+            // 2. POST /client/register-capabilities 注册全部 13 项 files.* 工具（同步当前白名单/授权目录提示，受 reregisterGate 串行保护）
+            NativeNoiseClient.HttpResult regResp;
+            await reregisterGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                pendingReregister = false;
+                var regSnap = engine.Policy.CaptureSnapshot();
+                var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
+                    ep.ClientId,
+                    ResolveDisplayName(ep),
+                    MuseNodeProtocol.PlatformWindows,
+                    MuseNodeProtocol.ClientVersion,
+                    engine.Policy.HomeDirectory,
+                    regSnap.ScopeMode == LocalFilesScopeMode.AllowlistOnly,
+                    regSnap.DisplayAllowedDirs);
 
-            var regResp = await noise.RequestOnOpenAsync(
-                "POST",
-                MuseNodeProtocol.PathRegisterCapabilities,
-                "application/json",
-                Encoding.UTF8.GetBytes(regPayload.ToJsonString()),
-                ct,
-                allowReconnect: false).ConfigureAwait(false);
+                regResp = await noise.RequestOnOpenAsync(
+                    "POST",
+                    MuseNodeProtocol.PathRegisterCapabilities,
+                    "application/json",
+                    Encoding.UTF8.GetBytes(regPayload.ToJsonString()),
+                    ct,
+                    allowReconnect: false).ConfigureAwait(false);
+            }
+            finally
+            {
+                reregisterGate.Release();
+            }
 
             if (!regResp.Ok)
             {
@@ -773,6 +898,14 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             RegisteredCommandCount = LocalFilesCommandEngine.AllCommandNames.Count;
             SetState(MuseNodeConnectionState.Registered,
                 $"已注册原生文件节点（{RegisteredCommandCount} 项 files.* 工具在线 · 代理: {noise.ProxyMode}）");
+            if (pendingReregister && tracker.TryAcquireWorker())
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await ReregisterCapabilitiesAsync(ct).ConfigureAwait(false); }
+                    finally { tracker.ReleaseWorker(); }
+                }, CancellationToken.None);
+            }
 
             // 3. 心跳循环 + 等待流关闭（严格 allowReconnect=false，防止绕过 /chat/subscribe 僵尸连接）
             string? disconnectDetail = null;
@@ -845,7 +978,9 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                         invoke.Command,
                         engine.DescribeAction(invoke.Command, invoke.Args),
                         invoke.Args.ToJsonString(),
-                        invoke.Command == "files.delete");
+                        invoke.Command == "files.delete",
+                        ep.AccountId,
+                        ep.AccountName);
 
                     using var approveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     approveCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp((invoke.ServerTimeoutMs ?? 90_000) / 1000 - 5, 15, 100)));
@@ -873,6 +1008,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                         if (decision == LocalFileApprovalDecision.AllowForTask && invoke.Command != "files.delete")
                         {
                             lock (stateLock) taskGrantUntilUtc = DateTimeOffset.UtcNow + TaskGrantDuration;
+                            TaskGrantChanged?.Invoke();
                         }
                         result = await engine.ExecuteAsync(invoke.Command, invoke.Args, vmBridge, ct).ConfigureAwait(false);
                     }
@@ -893,14 +1029,16 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         }
 
         sw.Stop();
-        InvocationsServed++;
+        Interlocked.Increment(ref invocationsServed);
         var entry = new LocalFileAuditEntry(
             DateTimeOffset.UtcNow,
             invoke.Command,
             targetPath,
             result.Ok,
             result.Ok ? result.Summary : ($"{result.ErrorCode}: {result.ErrorMessage}"),
-            sw.ElapsedMilliseconds);
+            sw.ElapsedMilliseconds,
+            ep.AccountId,
+            ep.AccountName);
         RecordAudit(entry);
 
         if (Volatile.Read(ref sessionGeneration) == myGen)
@@ -961,7 +1099,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
 
     private void SetState(MuseNodeConnectionState state, string msg)
     {
-        State = state;
+        Volatile.Write(ref stateCode, (int)state);
         StatusMessage = msg;
         StateChanged?.Invoke(state, msg);
     }
@@ -976,5 +1114,234 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         return "";
     }
 
-    public async ValueTask DisposeAsync() => await StopAsync().ConfigureAwait(false);
+    public async ValueTask DisposeAsync() => await StopAndRetireAsync().ConfigureAwait(false);
+}
+
+public sealed record MuseAccountNodeSnapshot(
+    long AccountId,
+    string AccountName,
+    MuseNodeConnectionState State,
+    string StatusMessage,
+    int RegisteredCommandCount,
+    bool IsTaskGrantActive,
+    string ActiveProxy);
+
+/// <summary>
+/// 多账号并行本地文件节点连接池：每个账号拥有独立的 MuseFilesNodeClient（独立 Noise XX 隧道、
+/// 独立代理租约、独立 5 分钟任务授权与重连退避），共享同一安全策略引擎与聚合审计流。
+/// </summary>
+public sealed class MuseFilesNodePool : IAsyncDisposable
+{
+    private const int MaxAggregatedAuditEntries = 500;
+
+    private readonly Func<LocalFilesNodeConfig> configProvider;
+    private readonly LocalFilesCommandEngine engine;
+    private readonly object poolGate = new();
+    private readonly Dictionary<long, MuseFilesNodeClient> clients = new();
+    private readonly object auditGate = new();
+    private readonly List<LocalFileAuditEntry> aggregatedAudit = new();
+    private volatile bool disposed;
+
+    public LocalFilesCommandEngine Engine => engine;
+
+    /// <summary>统一审批回调（转发每个账号的独立 LocalFileApprovalRequest，携带 AccountId / AccountName）。</summary>
+    public Func<LocalFileApprovalRequest, CancellationToken, Task<LocalFileApprovalDecision>>? ApprovalHandler { get; set; }
+
+    public event Action<long, MuseNodeConnectionState, string>? AccountStateChanged;
+    public event Action<LocalFileAuditEntry>? AuditLogged;
+    public event Action<long>? AccountTaskGrantChanged;
+
+    public MuseFilesNodePool(Func<LocalFilesNodeConfig> configProvider, LocalFilesCommandEngine? customEngine = null)
+    {
+        this.configProvider = configProvider ?? throw new ArgumentNullException(nameof(configProvider));
+        engine = customEngine ?? new LocalFilesCommandEngine(new LocalFilesPolicy(configProvider));
+    }
+
+    public MuseFilesNodeClient? GetClient(long accountId)
+    {
+        lock (poolGate)
+            return clients.TryGetValue(accountId, out var c) ? c : null;
+    }
+
+    public MuseFilesNodeClient GetOrCreateClient(long accountId)
+    {
+        lock (poolGate)
+        {
+            if (disposed) throw new ObjectDisposedException(nameof(MuseFilesNodePool));
+            if (clients.TryGetValue(accountId, out var existing) && !existing.IsRetired)
+                return existing;
+            var created = new MuseFilesNodeClient(configProvider, engine)
+            {
+                ApprovalHandler = (req, ct) =>
+                {
+                    var h = ApprovalHandler;
+                    return h != null ? h(req, ct) : Task.FromResult(LocalFileApprovalDecision.Deny);
+                },
+            };
+            created.StateChanged += (st, msg) => AccountStateChanged?.Invoke(accountId, st, msg);
+            created.TaskGrantChanged += () => AccountTaskGrantChanged?.Invoke(accountId);
+            created.AuditLogged += entry =>
+            {
+                lock (auditGate)
+                {
+                    if (aggregatedAudit.Count >= MaxAggregatedAuditEntries) aggregatedAudit.RemoveAt(0);
+                    aggregatedAudit.Add(entry);
+                }
+                AuditLogged?.Invoke(entry);
+            };
+            clients[accountId] = created;
+            return created;
+        }
+    }
+
+    public MuseNodeConnectionState GetState(long accountId)
+        => GetClient(accountId)?.State ?? MuseNodeConnectionState.Stopped;
+
+    public string GetStatusMessage(long accountId)
+        => GetClient(accountId)?.StatusMessage ?? "未连接";
+
+    public string GetActiveProxy(long accountId)
+        => GetClient(accountId)?.ActiveProxy ?? "";
+
+    public bool IsAccountActive(long accountId)
+        => GetState(accountId) is MuseNodeConnectionState.Registered
+            or MuseNodeConnectionState.Connecting
+            or MuseNodeConnectionState.Reconnecting;
+
+    public int RegisteredCount
+    {
+        get
+        {
+            lock (poolGate)
+                return clients.Values.Count(c => c.State == MuseNodeConnectionState.Registered);
+        }
+    }
+
+    public int ActiveCount
+    {
+        get
+        {
+            lock (poolGate)
+                return clients.Values.Count(c => c.State is MuseNodeConnectionState.Registered
+                    or MuseNodeConnectionState.Connecting
+                    or MuseNodeConnectionState.Reconnecting);
+        }
+    }
+
+    public bool AnyTaskGrantActive
+    {
+        get
+        {
+            lock (poolGate)
+                return clients.Values.Any(c => c.IsTaskGrantActive);
+        }
+    }
+
+    public IReadOnlyList<long> GetTrackedAccountIds()
+    {
+        lock (poolGate) return clients.Keys.ToList();
+    }
+
+    public IReadOnlyList<MuseAccountNodeSnapshot> GetSnapshots()
+    {
+        List<(long Id, MuseFilesNodeClient Client)> snap;
+        lock (poolGate)
+            snap = clients.Select(kv => (kv.Key, kv.Value)).ToList();
+        return snap.Select(x => new MuseAccountNodeSnapshot(
+            x.Id,
+            x.Client.ActiveAccountName,
+            x.Client.State,
+            x.Client.StatusMessage,
+            x.Client.RegisteredCommandCount,
+            x.Client.IsTaskGrantActive,
+            x.Client.ActiveProxy)).ToList();
+    }
+
+    public IReadOnlyList<LocalFileAuditEntry> GetAuditLog()
+    {
+        lock (auditGate) return aggregatedAudit.ToList();
+    }
+
+    public void ClearAuditLog()
+    {
+        lock (auditGate) aggregatedAudit.Clear();
+        List<MuseFilesNodeClient> snap;
+        lock (poolGate) snap = clients.Values.ToList();
+        foreach (var c in snap) c.ClearAuditLog();
+    }
+
+    public Task StartAccountAsync(
+        MuseNodeEndpointConfig ep,
+        Func<CancellationToken, Task<MuseNodeEndpointConfig?>>? endpointRefresher = null,
+        Func<bool>? canStart = null)
+    {
+        ArgumentNullException.ThrowIfNull(ep);
+        MuseFilesNodeClient? client;
+        lock (poolGate)
+        {
+            if (disposed) return Task.CompletedTask;
+            client = GetOrCreateClient(ep.AccountId);
+        }
+        return client.StartAsync(ep, endpointRefresher, () => !disposed && !client.IsRetired && (canStart == null || canStart()));
+    }
+
+    public async Task StopAccountAsync(long accountId, bool remove = false)
+    {
+        MuseFilesNodeClient? client;
+        lock (poolGate)
+        {
+            if (!clients.TryGetValue(accountId, out client)) return;
+            if (remove) clients.Remove(accountId);
+        }
+        if (remove)
+            await client.StopAndRetireAsync().ConfigureAwait(false);
+        else
+            await client.StopAsync().ConfigureAwait(false);
+    }
+
+    public async Task StopAllAsync(bool clear = false)
+    {
+        List<MuseFilesNodeClient> snap;
+        lock (poolGate)
+        {
+            snap = clients.Values.ToList();
+            if (clear) clients.Clear();
+        }
+        if (snap.Count == 0) return;
+        await Task.WhenAll(snap.Select(c => clear ? c.StopAndRetireAsync() : c.StopAsync())).ConfigureAwait(false);
+    }
+
+    public void RevokeTaskGrant(long accountId)
+        => GetClient(accountId)?.RevokeTaskGrant();
+
+    public void RevokeAllTaskGrants()
+    {
+        List<MuseFilesNodeClient> snap;
+        lock (poolGate) snap = clients.Values.ToList();
+        foreach (var c in snap) c.RevokeTaskGrant();
+    }
+
+    public async Task<int> ReregisterAllCapabilitiesAsync(CancellationToken ct = default)
+    {
+        List<MuseFilesNodeClient> active;
+        lock (poolGate)
+            active = clients.Values.Where(c => !c.IsRetired && c.State is MuseNodeConnectionState.Registered
+                or MuseNodeConnectionState.Connecting or MuseNodeConnectionState.Reconnecting).ToList();
+        if (active.Count == 0) return 0;
+        var tasks = new List<Task<bool>>(active.Count);
+        for (var i = 0; i < active.Count; i++)
+        {
+            // 多账号错峰 150~1200ms 重推，避免同毫秒齐射形成指纹关联
+            var jitter = i == 0 ? 0 : (150 + ((i * 230 + (int)(Environment.TickCount64 & 0xFF)) % 1050));
+            tasks.Add(active[i].ReregisterCapabilitiesAsync(ct, jitter));
+        }
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        return results.Count(ok => ok);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        disposed = true;
+        await StopAllAsync(clear: true).ConfigureAwait(false);
+    }
 }

@@ -60,8 +60,10 @@ public partial class MainWindow
             credentialTransferBusy = false;
             WebContainer.IsEnabled = true;
             RenderAccounts();
+            localFilesNodeWindow?.SyncActiveAccountHeader();
         }
         if (closing) return;
+        _ = RestartOrStopFilesNodeForProxyOrAccountChangeAsync(affectedAccountId: null);
         if (cleanupFailed)
         {
             if (current > 0) viewState.SetError(current, viewState.Version, Strings.CredBrowserReleaseFailed);

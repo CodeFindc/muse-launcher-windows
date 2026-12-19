@@ -1413,6 +1413,23 @@ public sealed class AccountWebHost : IAsyncDisposable
         catch { }
     }
 
+    /// <summary>按需切换 muse.ai 页内悬浮上传条（shown / hidden / not_upload_page / no_hook）。</summary>
+    public async Task<string> ToggleJarvisUploadBarAsync()
+    {
+        if (disposing || Control.CoreWebView2 == null) return "no_hook";
+        if (!MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source)) return "not_muse";
+        try
+        {
+            var raw = await Control.CoreWebView2.ExecuteScriptAsync(
+                "(function(){try{if(window.__museJarvisToggleUploadBar)return window.__museJarvisToggleUploadBar();return 'no_hook';}catch(e){return 'err';}})();");
+            return string.IsNullOrWhiteSpace(raw) ? "err" : raw.Trim().Trim('"');
+        }
+        catch
+        {
+            return "err";
+        }
+    }
+
     /// <summary>原生通道上传完成后回注 file_ref 附件或刷新 System files 页面（强验 muse.ai 来源）。</summary>
     public async Task NotifyNativeUploadedAttachmentsAsync(string fileRefItemsJson, string uploadMode)
     {

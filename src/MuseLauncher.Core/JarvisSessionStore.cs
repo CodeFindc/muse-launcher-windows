@@ -462,7 +462,7 @@ public sealed class JarvisSessionStore
               }catch(e){return;}
               if(window.__museJarvisHooked){if(window.__museJarvisRescan)window.__museJarvisRescan();return;}
               window.__museJarvisHooked=true;
-              var state={base:'',jwt:'',jwtScore:0,dir:'workspace/user/files',hiddenChatUi:false};
+              var state={base:'',jwt:'',jwtScore:0,dir:'workspace/user/files',barOpen:false,barOpenedAt:0,dismissedPendingCount:0,lastPath:(location.pathname||'')};
               var pendingChatAttachments=[];
               var vmProbeAt=0;
               var lastKey='';
@@ -655,7 +655,9 @@ public sealed class JarvisSessionStore
                               for(var i=0;i<pendingChatAttachments.length;i++)items.unshift(pendingChatAttachments[i]);
                               obj.params.items=items;
                               pendingChatAttachments=[];
-                              updateChatBar();
+                              state.barOpen=false;
+                              state.dismissedPendingCount=0;
+                              ensureFloatingBar();
                               data=JSON.stringify(obj);
                             }
                           }
@@ -675,12 +677,26 @@ public sealed class JarvisSessionStore
               window.__museJarvisAddPendingAttachments=function(raw){
                 try{
                   var arr=(typeof raw==='string')?JSON.parse(raw):raw;
-                  if(Array.isArray(arr)){
+                  if(Array.isArray(arr)&&arr.length){
                     for(var i=0;i<arr.length;i++)pendingChatAttachments.push(arr[i]);
-                    updateChatBar();
+                    state.dismissedPendingCount=0;
+                    ensureFloatingBar();
                   }
                 }catch(e){}
               };
+              function findWebFileInput(){
+                try{
+                  var inputs=document.querySelectorAll('input[type="file"]');
+                  for(var i=0;i<inputs.length;i++){
+                    var inp=inputs[i];
+                    if(!inp||inp.disabled)continue;
+                    var inDlg=false;
+                    try{inDlg=!!(inp.closest&&inp.closest('[role="dialog"],[aria-modal="true"]'));}catch(e){}
+                    if(!inDlg)return inp;
+                  }
+                }catch(e){}
+                return null;
+              }
               function isChatPage(){
                 var p=(location.pathname||'').toLowerCase();
                 return p==='/thread/new'||/^\/thread\/[a-z0-9_-]{6,}/.test(p)||/^\/chat(\/|$)/.test(p);
@@ -688,6 +704,22 @@ public sealed class JarvisSessionStore
               function isSystemFilesPage(){
                 var p=(location.pathname||'').toLowerCase();
                 return p.indexOf('/files')>=0||p.indexOf('/workspace')>=0;
+              }
+              function syncUploadBarPath(){
+                try{
+                  var cur=location.pathname||'';
+                  if(cur!==state.lastPath){state.lastPath=cur;state.barOpen=false;}
+                }catch(e){}
+              }
+              function isUploadBarVisible(){
+                var b=document.getElementById('__muse_chat_upload_bar');
+                return !!(b&&b.style.display&&b.style.display!=='none');
+              }
+              function closeUploadBar(dismissPending){
+                state.barOpen=false;
+                if(dismissPending)state.dismissedPendingCount=pendingChatAttachments.length;
+                var b=document.getElementById('__muse_chat_upload_bar');
+                if(b)b.style.display='none';
               }
               function updateChatBar(){
                 var b=document.getElementById('__muse_chat_native_btn');
@@ -707,7 +739,11 @@ public sealed class JarvisSessionStore
               function ensureFloatingBar(){
                 try{
                   if(!document.body)return;
-                  var show=!state.hiddenChatUi&&(isChatPage()||isSystemFilesPage());
+                  syncUploadBarPath();
+                  var canUploadPage=isChatPage()||isSystemFilesPage();
+                  var canSurface=canUploadPage||!!findWebFileInput();
+                  var hasActivePending=pendingChatAttachments.length>0&&pendingChatAttachments.length>state.dismissedPendingCount;
+                  var show=canSurface&&(state.barOpen||hasActivePending);
                   var bar=document.getElementById('__muse_chat_upload_bar');
                   if(!show){if(bar)bar.style.display='none';return;}
                   if(!bar){
@@ -720,18 +756,18 @@ public sealed class JarvisSessionStore
                     btnNative.type='button';
                     btnNative.textContent='⚡ 原生上传';
                     btnNative.style.cssText='border:none;border-radius:999px;padding:5px 11px;background:#3D7FFF;color:#fff;font-weight:600;cursor:pointer;font-size:12px;';
-                    btnNative.onclick=function(){postNative('openNativeUpload',{mode:isSystemFilesPage()?'files':'chat'});};
+                    btnNative.onclick=function(){closeUploadBar(false);postNative('openNativeUpload',{mode:isSystemFilesPage()?'files':'chat'});};
                     var btnFiles=document.createElement('button');
                     btnFiles.type='button';
                     btnFiles.textContent='📁 文件管理';
                     btnFiles.style.cssText='border:none;border-radius:999px;padding:5px 10px;background:rgba(125,135,155,0.22);color:inherit;font-weight:600;cursor:pointer;font-size:12px;';
-                    btnFiles.onclick=function(){postNative('openSystemFilesManager',{});};
+                    btnFiles.onclick=function(){closeUploadBar(false);postNative('openSystemFilesManager',{});};
                     var btnHide=document.createElement('button');
                     btnHide.type='button';
                     btnHide.textContent='✕';
-                    btnHide.title='本次隐藏浮条';
+                    btnHide.title='收起上传浮条';
                     btnHide.style.cssText='border:none;background:transparent;color:inherit;opacity:0.65;cursor:pointer;padding:2px 4px;font-size:12px;';
-                    btnHide.onclick=function(){state.hiddenChatUi=true;bar.style.display='none';};
+                    btnHide.onclick=function(){closeUploadBar(true);};
                     bar.appendChild(btnNative);
                     bar.appendChild(btnFiles);
                     bar.appendChild(btnHide);
@@ -742,6 +778,47 @@ public sealed class JarvisSessionStore
                   updateChatBar();
                 }catch(e){}
               }
+              window.__museJarvisSetUploadBarOpen=function(open){
+                try{
+                  syncUploadBarPath();
+                  if(!open){closeUploadBar(true);return 'hidden';}
+                  var canShow=isChatPage()||isSystemFilesPage()||!!findWebFileInput();
+                  if(!canShow)return 'not_upload_page';
+                  state.barOpen=true;
+                  state.barOpenedAt=Date.now();
+                  state.dismissedPendingCount=0;
+                  ensureFloatingBar();
+                  return isUploadBarVisible()?'shown':'not_upload_page';
+                }catch(e){return 'err';}
+              };
+              window.__museJarvisToggleUploadBar=function(){
+                return window.__museJarvisSetUploadBarOpen(!isUploadBarVisible());
+              };
+              try{
+                document.addEventListener('pointerdown',function(ev){
+                  try{
+                    if(!state.barOpen||pendingChatAttachments.length>0)return;
+                    if(Date.now()-(state.barOpenedAt||0)<250)return;
+                    var bar=document.getElementById('__muse_chat_upload_bar');
+                    if(bar&&bar.contains(ev&&ev.target))return;
+                    closeUploadBar(false);
+                  }catch(e){}
+                },true);
+                document.addEventListener('keydown',function(ev){
+                  try{if(ev&&ev.key==='Escape'&&state.barOpen&&pendingChatAttachments.length===0)closeUploadBar(false);}catch(e){}
+                });
+                window.addEventListener('dragenter',function(ev){
+                  try{
+                    if(state.barOpen)return;
+                    var ts=ev&&ev.dataTransfer&&ev.dataTransfer.types;
+                    if(ts&&Array.prototype.indexOf.call(ts,'Files')>=0){window.__museJarvisSetUploadBarOpen(true);}
+                  }catch(e){}
+                });
+                window.addEventListener('drop',function(){
+                  try{if(state.barOpen&&pendingChatAttachments.length===0)setTimeout(function(){if(state.barOpen&&pendingChatAttachments.length===0)closeUploadBar(false);},400);}catch(e){}
+                },true);
+                window.addEventListener('popstate',function(){ensureFloatingBar();});
+              }catch(e){}
               window.__museJarvisRescan=function(){
                 postNative('getSavedStateJson',{});
                 probeVmList();
