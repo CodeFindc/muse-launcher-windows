@@ -319,17 +319,20 @@ public sealed class LocalFilesPolicy
         public string[] AllowedDirs { get; }
         public string[] DisplayAllowedDirs { get; }
         public string[] BlockedDirs { get; }
+        public string[] ProtectedBrowserDirs { get; }
 
         public PolicyConfigSnapshot(
             LocalFilesScopeMode scopeMode,
             string[] allowedDirs,
             string[] blockedDirs,
-            string[]? displayAllowedDirs = null)
+            string[]? displayAllowedDirs = null,
+            string[]? protectedBrowserDirs = null)
         {
             ScopeMode = scopeMode;
             AllowedDirs = allowedDirs;
             DisplayAllowedDirs = displayAllowedDirs ?? allowedDirs;
             BlockedDirs = blockedDirs;
+            ProtectedBrowserDirs = protectedBrowserDirs ?? Array.Empty<string>();
         }
     }
 
@@ -381,7 +384,21 @@ public sealed class LocalFilesPolicy
             cfg.ScopeMode,
             ExpandFolderList(cfg.AllowedFolders),
             ExpandFolderList(cfg.BlockedFolders),
-            NormalizeDisplayFolderList(cfg.AllowedFolders));
+            NormalizeDisplayFolderList(cfg.AllowedFolders),
+            ExpandExtraBrowserProtectedDirs());
+    }
+
+    private static string[] ExpandExtraBrowserProtectedDirs()
+    {
+        var extras = LocalBrowserCatalog.GetExtraProtectedProfileRoots();
+        if (extras.Length == 0) return Array.Empty<string>();
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var extra in extras)
+        {
+            if (!string.IsNullOrWhiteSpace(extra))
+                AddNormalizedAndReal(set, extra);
+        }
+        return set.Count == 0 ? Array.Empty<string>() : set.ToArray();
     }
 
     private static string[] NormalizeDisplayFolderList(List<string>? folders)
@@ -704,6 +721,16 @@ public sealed class LocalFilesPolicy
                 return ("permission_denied", "Muse's own data is off-limits to the agent.");
         }
 
+        // 同步保护用户自定义的外部浏览器稳定会话目录，防止 AI 文件工具读写外部浏览器 Cookie 与登录态
+        var browserProtectedDirs = snapshot != null
+            ? snapshot.ProtectedBrowserDirs
+            : ExpandExtraBrowserProtectedDirs();
+        foreach (var normBrowserRoot in browserProtectedDirs)
+        {
+            if (IsWithin(canonical, normBrowserRoot))
+                return ("permission_denied", "That path holds Muse external browser session data, so it isn't available to the agent.");
+        }
+
         var segs = SplitSegments(canonical);
         for (var i = 0; i < segs.Length; i++)
         {
@@ -825,6 +852,10 @@ public sealed class LocalFilesPolicy
         foreach (var nb in snap.BlockedDirs)
         {
             if (IsWithin(nb, canonicalDir)) return true;
+        }
+        foreach (var np in snap.ProtectedBrowserDirs)
+        {
+            if (IsWithin(np, canonicalDir)) return true;
         }
 
         // 拦截对任一 DeniedPathRuns 前缀目录或 DeniedComponents 目录执行移动/重命名/删除（如 ~/.claude、~/.docker、~/AppData）
@@ -1003,7 +1034,7 @@ public sealed class LocalFilesPolicy
     /// 当目标路径尚不存在时，定位最近存在的祖先目录并对其执行真实路径解析，再拼回剩余子路径；
     /// 若存在任一重解析点或路径无法安全解析，严格 Fail-Closed 返回 permission_denied，绝不吞异常放行。
     /// </summary>
-    private static (string? ResolvedPath, string? ErrorCode, string? ErrorMessage) ResolveRealFinalPathFailClosed(string canonical)
+    internal static (string? ResolvedPath, string? ErrorCode, string? ErrorMessage) ResolveRealFinalPathFailClosed(string canonical)
     {
         if (!OperatingSystem.IsWindows())
             return (canonical, null, null);

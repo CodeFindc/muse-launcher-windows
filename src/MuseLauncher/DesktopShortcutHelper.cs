@@ -38,6 +38,71 @@ public static class DesktopShortcutHelper
         return WriteShortcut(displayName, $"--start_pool={safeId} --fullscreen=true", iconPath);
     }
 
+    /// <summary>
+    /// 为外部 Chromium 浏览器创建带固定调试端口（如 9222）与稳定会话目录（--user-data-dir）的桌面快捷方式，
+    /// 双击即可直接以稳定独立会话启动外部浏览器，MuseLauncher 可随时一键接入。
+    /// </summary>
+    public static string CreateExternalBrowserShortcut(
+        LocalBrowserInfo browser,
+        int port,
+        string profileDir,
+        long accountId,
+        string? accountName,
+        bool restoreLastSession,
+        string? directProxyArg = null,
+        bool forceProxy = false,
+        bool blockWebRtc = true)
+    {
+        ArgumentNullException.ThrowIfNull(browser);
+        if (port is <= 0 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port), "调试端口必须在 1 到 65535 之间");
+        if (!LocalBrowserCatalog.TryNormalizeLocalExecutablePath(browser.ExecutablePath, out var normalizedExe)
+            || LocalBrowserCatalog.IsUnsupportedNonChromiumExecutable(normalizedExe))
+            throw new InvalidOperationException("外部浏览器可执行文件无效或不支持 CDP 调试");
+
+        if (string.IsNullOrWhiteSpace(profileDir))
+            throw new ArgumentException("外部浏览器稳定会话目录不能为空", nameof(profileDir));
+        var (dirOk, normalizedProfileDir, dirErr) = LocalBrowserCatalog.ValidateStableProfileRoot(profileDir);
+        if (!dirOk || string.IsNullOrWhiteSpace(normalizedProfileDir))
+            throw new InvalidOperationException(dirErr ?? "外部浏览器稳定会话目录无效");
+
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (string.IsNullOrWhiteSpace(desktop) || !Directory.Exists(desktop))
+            throw new DirectoryNotFoundException("无法访问当前用户的桌面目录");
+
+        Directory.CreateDirectory(normalizedProfileDir);
+        var args = LocalBrowserCatalog.BuildLaunchArguments(
+            port,
+            normalizedProfileDir,
+            restoreLastSession,
+            hasSavedSession: true,
+            startUrl: null,
+            proxyServerArg: directProxyArg,
+            forceProxy: forceProxy,
+            blockWebRtc: blockWebRtc);
+        var argLine = string.Join(' ', args.Select(a => LocalBrowserCatalog.QuoteWindowsArgument(a, quoteShellMetachars: true)));
+
+        var cleanBrowserName = browser.Label.Split('(')[0].Replace("[自定义]", "").Trim();
+        if (string.IsNullOrWhiteSpace(cleanBrowserName)) cleanBrowserName = "Browser";
+        var acctSuffix = string.IsNullOrWhiteSpace(accountName) ? "" : ("-" + accountName.Trim());
+        var fixedTail = (accountId > 0 ? $" [acct{accountId}]" : "") + $" ({port})";
+        // 先截断前缀再拼接固定后缀 [acct{id}] ({port})，并保证整条桌面路径 <= 240 字符，绝不裁掉账号区分标识
+        var maxPathFileNameLen = Math.Max(20, Math.Min(80, 240 - desktop.Length - 5));
+        var maxPrefixLen = Math.Max(8, maxPathFileNameLen - fixedTail.Length);
+        var prefix = SanitizeFileName($"Muse {cleanBrowserName}{acctSuffix}", maxPrefixLen);
+        var safeName = SanitizeFileName(prefix + fixedTail, maxPathFileNameLen);
+        var shortcutPath = Path.Combine(desktop, safeName + ".lnk");
+        var desc = $"Muse 外部浏览器 ({cleanBrowserName} · 端口 {port} · 稳定会话目录)";
+        WriteShellLink(
+            shortcutPath,
+            normalizedExe,
+            argLine,
+            Path.GetDirectoryName(normalizedExe) ?? "",
+            desc,
+            normalizedExe);
+        return shortcutPath;
+    }
+
     private static string WriteShortcut(string displayName, string arguments, string iconPath)
     {
         var exePath = Environment.ProcessPath;
@@ -163,11 +228,24 @@ public static class DesktopShortcutHelper
         return iconPath;
     }
 
-    private static string SanitizeFileName(string name)
+    private static readonly HashSet<string> ReservedWinFileNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    private static string SanitizeFileName(string name, int maxLength = 80)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var chars = name.Trim().Select(c => invalid.Contains(c) ? '_' : c).ToArray();
-        var result = new string(chars).Trim().TrimEnd('.');
-        return string.IsNullOrEmpty(result) ? "Muse" : result;
+        var chars = name.Trim().Select(c => invalid.Contains(c) || char.IsControl(c) ? '_' : c).ToArray();
+        var result = new string(chars).Trim().TrimEnd(' ', '.');
+        if (result.Length > maxLength)
+            result = result[..maxLength].TrimEnd(' ', '.');
+        var dot = result.IndexOf('.');
+        var stem = (dot >= 0 ? result[..dot] : result).TrimEnd(' ', '.');
+        if (string.IsNullOrEmpty(result) || ReservedWinFileNames.Contains(stem))
+            return "Muse_" + (string.IsNullOrEmpty(result) ? "Shortcut" : result);
+        return result;
     }
 }

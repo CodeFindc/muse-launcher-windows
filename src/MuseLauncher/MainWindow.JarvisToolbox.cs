@@ -40,6 +40,8 @@ public partial class MainWindow
             Path.Combine(appDir, "Toolbox"),
             new DpapiSecretProtector("SharedToolbox.v1"));
         localFilesConfig = LocalFilesConfigStore.Load();
+        var browserCfg = LocalBrowserConfigStore.Load();
+        LocalBrowserCatalog.SetExtraProtectedProfileRoots(LocalBrowserConfigStore.CollectAllProtectedRoots(browserCfg));
         var policy = new LocalFilesPolicy(
             () => localFilesConfig,
             extraProtectedDirs: new[] { appDir });
@@ -854,6 +856,7 @@ public partial class MainWindow
         var bridge = new LocalBrowserWindow.HostBridge
         {
             GetCurrentAccount = () => store.FindById(store.GetCurrentId()),
+            FindAccountById = id => store.FindById(id),
             GetActiveWebHost = () =>
             {
                 var cur = store.GetCurrentId();

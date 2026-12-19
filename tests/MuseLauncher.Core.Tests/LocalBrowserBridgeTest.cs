@@ -543,10 +543,521 @@ public class LocalBrowserBridgeTest
         Assert.NotNull(list);
     }
 
+    [Theory]
+    [InlineData("\"C:\\Program Files\\Supermium\\chrome.exe\" --single-argument %1", "C:\\Program Files\\Supermium\\chrome.exe")]
+    [InlineData("C:\\Users\\demo\\AppData\\Local\\Programs\\Quark\\quark.exe --brand-clouddrive", "C:\\Users\\demo\\AppData\\Local\\Programs\\Quark\\quark.exe")]
+    [InlineData("C:\\Program Files\\Internet Explorer\\iexplore.exe", "C:\\Program Files\\Internet Explorer\\iexplore.exe")]
+    [InlineData("   \"D:\\Browsers\\Brave\\brave.exe\"   ", "D:\\Browsers\\Brave\\brave.exe")]
+    [InlineData("", null)]
+    [InlineData("not a command", null)]
+    public void TryExtractExecutableFromShellCommand_HandlesQuotedUnquotedAndArgs(string raw, string? expected)
+    {
+        Assert.Equal(expected, LocalBrowserCatalog.TryExtractExecutableFromShellCommand(raw));
+    }
+
+    [Fact]
+    public void DetectInstalledBrowsers_FiltersNonChromium_SpoofedRegistryChrome_ElectronApps_AndDeduplicates()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "muse_browser_scan_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            // 1. 非 Chromium 浏览器与危险脚本（即使从注册表扫出或作为自定义路径也必须剔除）
+            var ffDir = Path.Combine(tempRoot, "Mozilla Firefox");
+            Directory.CreateDirectory(ffDir);
+            var ffExe = Path.Combine(ffDir, "firefox.exe");
+            File.WriteAllBytes(ffExe, Array.Empty<byte>());
+
+            var ieDir = Path.Combine(tempRoot, "Internet Explorer");
+            Directory.CreateDirectory(ieDir);
+            var ieExe = Path.Combine(ieDir, "iexplore.exe");
+            File.WriteAllBytes(ieExe, Array.Empty<byte>());
+
+            var batPath = Path.Combine(tempRoot, "evil.bat");
+            File.WriteAllText(batPath, "@echo off");
+
+            // 2. 伪造 HKCU 的 chrome.exe（无 Chromium 运行时标记，必须拦截防劫持）
+            var spoofDir = Path.Combine(tempRoot, "SpoofChrome");
+            Directory.CreateDirectory(spoofDir);
+            var spoofChrome = Path.Combine(spoofDir, "chrome.exe");
+            File.WriteAllBytes(spoofChrome, Array.Empty<byte>());
+
+            // 3. Electron 桌面应用（含 resources\app.asar + resources.pak，不能误识为浏览器）
+            var elecDir = Path.Combine(tempRoot, "MyElectronApp");
+            Directory.CreateDirectory(Path.Combine(elecDir, "resources"));
+            var elecExe = Path.Combine(elecDir, "myelectron.exe");
+            File.WriteAllBytes(elecExe, Array.Empty<byte>());
+            File.WriteAllBytes(Path.Combine(elecDir, "resources.pak"), Array.Empty<byte>());
+            File.WriteAllBytes(Path.Combine(elecDir, "resources", "app.asar"), Array.Empty<byte>());
+
+            // 4. 独立盘符安装的 Supermium（带版本号子目录 chrome.dll 强标记）
+            var supDir = Path.Combine(tempRoot, "Supermium");
+            var supVerDir = Path.Combine(supDir, "138.0.7204.300");
+            Directory.CreateDirectory(supVerDir);
+            var supExe = Path.Combine(supDir, "chrome.exe");
+            File.WriteAllBytes(supExe, Array.Empty<byte>());
+            File.WriteAllBytes(Path.Combine(supVerDir, "chrome.dll"), Array.Empty<byte>());
+
+            // 5. 第三方 Chromium 派生浏览器（chrome_elf.dll + resources.pak 强标记）
+            var forkDir = Path.Combine(tempRoot, "MyFork");
+            Directory.CreateDirectory(forkDir);
+            var forkExe = Path.Combine(forkDir, "myfork.exe");
+            File.WriteAllBytes(forkExe, Array.Empty<byte>());
+            File.WriteAllBytes(Path.Combine(forkDir, "chrome_elf.dll"), Array.Empty<byte>());
+            File.WriteAllBytes(Path.Combine(forkDir, "resources.pak"), Array.Empty<byte>());
+
+            // 6. Opera 同目录 opera.exe 与 launcher.exe 去重（忽略 launcher.exe 包装器）
+            var operaDir = Path.Combine(tempRoot, "Opera");
+            Directory.CreateDirectory(operaDir);
+            var operaExe = Path.Combine(operaDir, "opera.exe");
+            var operaLauncher = Path.Combine(operaDir, "launcher.exe");
+            File.WriteAllBytes(operaExe, Array.Empty<byte>());
+            File.WriteAllBytes(operaLauncher, Array.Empty<byte>());
+            File.WriteAllBytes(Path.Combine(operaDir, "chrome.dll"), Array.Empty<byte>());
+
+            // 7. 无 Chromium 运行时标记的未知 exe 必须忽略
+            var bogusDir = Path.Combine(tempRoot, "BogusApp");
+            Directory.CreateDirectory(bogusDir);
+            var bogusExe = Path.Combine(bogusDir, "randomapp.exe");
+            File.WriteAllBytes(bogusExe, Array.Empty<byte>());
+
+            // TryNormalizeLocalExecutablePath 严格拒 UNC / 混合斜杠 UNC / 相对路径 / 非 .exe
+            Assert.False(LocalBrowserCatalog.TryNormalizeLocalExecutablePath(@"\\evil.host\share\chrome.exe", out _));
+            Assert.False(LocalBrowserCatalog.TryNormalizeLocalExecutablePath(@"\/evil.host\share\chrome.exe", out _));
+            Assert.False(LocalBrowserCatalog.TryNormalizeLocalExecutablePath(@"chrome.exe", out _));
+            Assert.False(LocalBrowserCatalog.TryNormalizeLocalExecutablePath(@"C:chrome.exe", out _));
+            Assert.False(LocalBrowserCatalog.TryNormalizeLocalExecutablePath(batPath, out _));
+            Assert.True(LocalBrowserCatalog.IsUnsupportedNonChromiumExecutable(@"C:\Windows\System32\cmd.exe"));
+            Assert.True(LocalBrowserCatalog.IsUnsupportedNonChromiumExecutable(@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+
+            var candidates = new[]
+            {
+                new DiscoveredBrowserCandidate(ffExe, "Firefox", "registry"),
+                new DiscoveredBrowserCandidate(ieExe, "Internet Explorer", "registry"),
+                new DiscoveredBrowserCandidate(spoofChrome, "Fake Chrome", "registry"),
+                new DiscoveredBrowserCandidate(elecExe, "Electron App", "registry"),
+                new DiscoveredBrowserCandidate(supExe, "Supermium", "registry"),
+                new DiscoveredBrowserCandidate(supExe, "Supermium Duplicate", "registry"),
+                new DiscoveredBrowserCandidate(forkExe, "My Chromium Fork", "registry"),
+                new DiscoveredBrowserCandidate(operaExe, "Opera", "registry"),
+                new DiscoveredBrowserCandidate(operaLauncher, "Opera Launcher", "registry"),
+                new DiscoveredBrowserCandidate(bogusExe, "Random App", "registry"),
+                new DiscoveredBrowserCandidate(@"\/attacker\share\chrome.exe", "Evil UNC", "registry"),
+            };
+
+            // 即使将 .bat 或 firefox.exe 传入 customExePath 也必须拒绝
+            var detectedWithBadCustom = LocalBrowserCatalog.DetectInstalledBrowsers(customExePath: batPath, extraCandidates: candidates);
+            Assert.DoesNotContain(detectedWithBadCustom, b => string.Equals(b.ExecutablePath, batPath, StringComparison.OrdinalIgnoreCase));
+            var detectedWithFirefoxCustom = LocalBrowserCatalog.DetectInstalledBrowsers(customExePath: ffExe, extraCandidates: candidates);
+            Assert.DoesNotContain(detectedWithFirefoxCustom, b => string.Equals(b.ExecutablePath, ffExe, StringComparison.OrdinalIgnoreCase));
+
+            var detected = LocalBrowserCatalog.DetectInstalledBrowsers(customExePath: null, extraCandidates: candidates);
+            Assert.DoesNotContain(detected, b => string.Equals(b.ExecutablePath, ffExe, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(detected, b => string.Equals(b.ExecutablePath, ieExe, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(detected, b => string.Equals(b.ExecutablePath, spoofChrome, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(detected, b => string.Equals(b.ExecutablePath, elecExe, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(detected, b => string.Equals(b.ExecutablePath, bogusExe, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(detected, b => string.Equals(b.ExecutablePath, operaLauncher, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(1, detected.Count(b => string.Equals(b.ExecutablePath, supExe, StringComparison.OrdinalIgnoreCase)));
+            Assert.Contains(detected, b => b.Kind == "supermium" && string.Equals(b.ExecutablePath, supExe, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(detected, b => b.Kind == "opera" && string.Equals(b.ExecutablePath, operaExe, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(detected, b => b.Kind == "myfork" && b.Label.Contains("My Chromium Fork") && string.Equals(b.ExecutablePath, forkExe, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void StableProfileDirectory_IsPortIndependent_AccountIsolated_AndBlocksAllUnsafeRoots()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "muse_profile_root_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Directory.CreateDirectory(tempRoot);
+
+            // 同一账号+同一浏览器在不同调试端口间共享同一稳定目录，更换 9222/9223 不丢会话
+            var dir9222 = LocalBrowserCatalog.ResolveStableProfileDirectory("chrome", accountId: 7, customProfileRoot: tempRoot, legacyPortHint: 9222);
+            var dir9223 = LocalBrowserCatalog.ResolveStableProfileDirectory("chrome", accountId: 7, customProfileRoot: tempRoot, legacyPortHint: 9223);
+            Assert.Equal(dir9222, dir9223);
+            Assert.EndsWith("chrome_acct7", dir9222);
+
+            // 不同账号与不同浏览器严格隔离
+            var otherAcct = LocalBrowserCatalog.ResolveStableProfileDirectory("chrome", accountId: 8, customProfileRoot: tempRoot);
+            var otherBrowser = LocalBrowserCatalog.ResolveStableProfileDirectory("edge", accountId: 7, customProfileRoot: tempRoot);
+            Assert.NotEqual(dir9222, otherAcct);
+            Assert.NotEqual(dir9222, otherBrowser);
+
+            // HasSavedSession 仅检测自建哨兵或 Default\Preferences（绝不依赖探测 Cookies / Local State 避免 AV 启发式）
+            Assert.False(LocalBrowserCatalog.HasSavedSession(dir9222));
+            Directory.CreateDirectory(Path.Combine(dir9222, "Default"));
+            File.WriteAllText(Path.Combine(dir9222, "Default", "Preferences"), "{}");
+            Assert.True(LocalBrowserCatalog.HasSavedSession(dir9222));
+
+            // 校验拒绝危险目录：盘符根、UNC、混合斜杠 UNC、盘符相对、根相对、NTFS ADS、控制字符、保留设备名、系统目录、%USERPROFILE%、%LOCALAPPDATA%\MuseLauncher、各浏览器默认 User Data
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot("C:\\").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot("\\\\server\\share\\profiles").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot("\\/attacker.com\\share\\profiles").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot("/\\attacker.com\\share\\profiles").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot("C:relative\\profiles").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot("\\rootrelative\\profiles").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot("relative\\profiles").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Path.Combine(tempRoot, "dir:ads")).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(tempRoot + "\r\n").Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Path.Combine(tempRoot, "CON", "profiles")).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MuseLauncher")).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MuseLauncher", "Profiles")).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "User Data")).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Opera Software", "Opera Stable")).Ok);
+            Assert.True(LocalBrowserCatalog.ValidateStableProfileRoot(tempRoot).Ok);
+            Assert.True(LocalBrowserCatalog.ValidateStableProfileRoot(LocalBrowserCatalog.ProfilesRoot).Ok);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void BuildLaunchArguments_QuotesShellMetacharsAndBackslashes_AndStandaloneShortcutNeverThrowsOnBadProxy()
+    {
+        var savedArgs = LocalBrowserCatalog.BuildLaunchArguments(
+            port: 9222,
+            profileDir: @"D:\Muse Profiles\chrome_acct1",
+            restoreLastSession: true,
+            hasSavedSession: true,
+            startUrl: "https://www.google.com/",
+            proxyServerArg: "http://127.0.0.1:7890",
+            forceProxy: true,
+            blockWebRtc: true);
+        Assert.Contains("--remote-debugging-port=9222", savedArgs);
+        Assert.Contains("--remote-debugging-address=127.0.0.1", savedArgs);
+        Assert.Contains(@"--user-data-dir=D:\Muse Profiles\chrome_acct1", savedArgs);
+        Assert.Contains("--restore-last-session", savedArgs);
+        Assert.Contains("--proxy-bypass-list=<-loopback>", savedArgs);
+        Assert.DoesNotContain("https://www.google.com/", savedArgs);
+
+        var freshArgs = LocalBrowserCatalog.BuildLaunchArguments(
+            port: 9222,
+            profileDir: @"D:\MuseProfiles\chrome_acct1",
+            restoreLastSession: true,
+            hasSavedSession: false,
+            startUrl: "https://www.google.com/");
+        Assert.Contains("--new-window", freshArgs);
+        Assert.Contains("https://www.google.com/", freshArgs);
+        Assert.DoesNotContain("--restore-last-session", freshArgs);
+
+        // 严格验证 cmd/PowerShell 元字符与 Win32 CommandLineToArgvW 反斜杠转义
+        var cmdLine = LocalBrowserCatalog.FormatCommandLine(@"C:\Program Files\Google\Chrome\Application\chrome.exe", savedArgs);
+        Assert.Contains("\"--proxy-bypass-list=<-loopback>\"", cmdLine);
+        Assert.Equal("\"C:\\a b\\\\\"", LocalBrowserCatalog.QuoteWindowsArgument(@"C:\a b\"));
+        Assert.Equal("\"a&b|c\"", LocalBrowserCatalog.QuoteWindowsArgument("a&b|c"));
+        Assert.Equal("\"say \\\"hi\\\"\"", LocalBrowserCatalog.QuoteWindowsArgument("say \"hi\""));
+
+        // 独立快捷方式 Fail-Closed 校验：任意非法代理字符串绝不能抛 FormatException，且 IPv6 正确加方括号
+        Assert.True(LocalBrowserCatalog.CanCreateStandaloneShortcut("", false, out var directProxy, out _));
+        Assert.Null(directProxy);
+        Assert.True(LocalBrowserCatalog.CanCreateStandaloneShortcut("http://127.0.0.1:7890", false, out var httpProxy, out _));
+        Assert.Equal("http://127.0.0.1:7890", httpProxy);
+        Assert.True(LocalBrowserCatalog.CanCreateStandaloneShortcut("http://[2001:db8::1]:8080", false, out var ipv6Proxy, out _));
+        Assert.Equal("http://[2001:db8::1]:8080", ipv6Proxy);
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("", true, out _, out _));
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("vless://uuid@example.com:443", false, out _, out _));
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("http://user:pass@127.0.0.1:7890", false, out _, out _));
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("socks5://127.0.0.1:1080", false, out _, out _));
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("socks4://127.0.0.1:1080", false, out _, out _));
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("http://bad-host:99999", false, out _, out _));
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("http://has space:8080", false, out _, out _));
+        Assert.False(LocalBrowserCatalog.CanCreateStandaloneShortcut("http://bad\nproxy:80", false, out _, out _));
+    }
+
+    [Fact]
+    public void PortLeases_AndAttachGuards_PreventCrossAccountHijack_AndForceProxyBypass()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "muse_browser_lease_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Directory.CreateDirectory(tempRoot);
+            var cfgPath = Path.Combine(tempRoot, "local_browser_config.json");
+
+            // 默认退出不保活，避免长期裸奔无鉴权 9222 调试口
+            Assert.False(new LocalBrowserConfig().KeepBrowserRunningOnExit);
+
+            // 账号 101 通过快捷方式登记了端口 9222 租约
+            LocalBrowserConfigStore.RecordPortLease(9222, new BrowserPortLease
+            {
+                AccountId = 101,
+                ProfileDir = Path.Combine(tempRoot, "chrome_acct101"),
+                BrowserKind = "chrome",
+                RawProxy = "",
+                ForceProxy = false,
+                ProcessId = 0,
+                IsShortcutLease = true,
+                UpdatedUtcTicks = DateTimeOffset.UtcNow.Ticks,
+            }, cfgPath);
+
+            // 账号 101（直连）允许附着 9222
+            Assert.True(LocalBrowserCatalog.CanAttachAccountToPort(9222, 101, "", false, out _, cfgPath));
+            // 账号 202（即便同为直连）绝对禁止劫持账号 101 的 9222 端口
+            Assert.False(LocalBrowserCatalog.CanAttachAccountToPort(9222, 202, "", false, out var crossErr, cfgPath));
+            Assert.Contains("其他账号", crossErr);
+            // 账号 101 若随后开启强制代理或配置代理，未由本进程托管的 9222 端口严格 Fail-Closed 拒绝附着
+            Assert.False(LocalBrowserCatalog.CanAttachAccountToPort(9222, 101, "http://127.0.0.1:7890", false, out var proxyErr, cfgPath));
+            Assert.Contains("代理", proxyErr);
+            Assert.False(LocalBrowserCatalog.CanAttachAccountToPort(9222, 101, "", true, out _, cfgPath));
+
+            // P0 #2 回归：旧 UI 内存快照调用 Save() 绝不能覆写磁盘最新租约，也绝不能复活已被 ClearPortLease 清除的租约
+            var staleUiSnapshot = LocalBrowserConfigStore.Load(cfgPath);
+            LocalBrowserConfigStore.RecordPortLease(9222, new BrowserPortLease
+            {
+                AccountId = 202,
+                LeaseToken = "tok-new-202",
+                ProfileDir = Path.Combine(tempRoot, "chrome_acct202"),
+                IsShortcutLease = true,
+            }, cfgPath);
+            LocalBrowserConfigStore.RecordPortLease(9223, new BrowserPortLease
+            {
+                AccountId = 303,
+                LeaseToken = "tok-303",
+                ProfileDir = Path.Combine(tempRoot, "chrome_acct303"),
+                IsShortcutLease = true,
+            }, cfgPath);
+            LocalBrowserConfigStore.ClearPortLease(9223, 303, "tok-303", cfgPath);
+
+            staleUiSnapshot.DebugPort = 9229;
+            LocalBrowserConfigStore.Save(staleUiSnapshot, cfgPath);
+            Assert.Equal(202, LocalBrowserConfigStore.TryGetPortLease(9222, cfgPath)?.AccountId);
+            Assert.Null(LocalBrowserConfigStore.TryGetPortLease(9223, cfgPath));
+
+            // P0 #3 回归：ClearPortLease 带旧 LeaseToken 时绝不能误删已升级的新 LeaseToken 租约
+            LocalBrowserConfigStore.ClearPortLease(9222, 202, "tok-stale-old", cfgPath);
+            Assert.Equal("tok-new-202", LocalBrowserConfigStore.TryGetPortLease(9222, cfgPath)?.LeaseToken);
+            LocalBrowserConfigStore.ClearPortLease(9222, 202, "tok-new-202", cfgPath);
+            Assert.Null(LocalBrowserConfigStore.TryGetPortLease(9222, cfgPath));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ValidateStableProfileRoot_AndExecutablePath_HandleShortInputs_UserAncestors_PersonalDirs_Junctions_AndLockSafety()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "muse_browser_r2_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Directory.CreateDirectory(tempRoot);
+
+            // P1 #2 回归：0/1/2 字符短串与内嵌引号绝不抛 ArgumentOutOfRangeException
+            foreach (var bad in new[] { "a", ":", "\"\"", "C:", "ab", @"D:\bad""dir" })
+            {
+                Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(bad).Ok);
+                Assert.False(LocalBrowserCatalog.TryNormalizeLocalExecutablePath(bad, out _));
+            }
+
+            // P1 #4 回归：拦截 %USERPROFILE% 上级目录（如 C:\Users）及 Desktop / Documents / Downloads
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var usersParent = Path.GetDirectoryName(userProfile.TrimEnd('\\', '/'));
+            if (!string.IsNullOrWhiteSpace(usersParent))
+                Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(usersParent).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)).Ok);
+            Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(Path.Combine(userProfile, "Downloads")).Ok);
+
+            // P1 #4 回归：指向系统目录 C:\Windows 的 NTFS Junction 必须被真实路径展开拦截
+            if (OperatingSystem.IsWindows())
+            {
+                var junctionPath = Path.Combine(tempRoot, "win_junc");
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    };
+                    psi.ArgumentList.Add("/c");
+                    psi.ArgumentList.Add("mklink");
+                    psi.ArgumentList.Add("/J");
+                    psi.ArgumentList.Add(junctionPath);
+                    psi.ArgumentList.Add(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+                    using var p = System.Diagnostics.Process.Start(psi);
+                    p?.WaitForExit(3000);
+                    if (Directory.Exists(junctionPath))
+                    {
+                        Assert.False(LocalBrowserCatalog.ValidateStableProfileRoot(junctionPath).Ok);
+                    }
+                }
+                finally
+                {
+                    try { if (Directory.Exists(junctionPath)) Directory.Delete(junctionPath, false); } catch { }
+                }
+            }
+
+            // P1 #3 回归：CollectAllProtectedRoots 必须保留尚未创建的 StableProfileRoot
+            var notCreatedYet = Path.Combine(tempRoot, "FutureBrowserProfiles");
+            var cfgFuture = new LocalBrowserConfig { StableProfileRoot = notCreatedYet };
+            var protectedRoots = LocalBrowserConfigStore.CollectAllProtectedRoots(cfgFuture);
+            Assert.Contains(protectedRoots, p => string.Equals(p, notCreatedYet, StringComparison.OrdinalIgnoreCase));
+
+            // P1 #5 回归：配置文件被独占锁占用时 Save 抛出 IOException 而不拿空对象覆盖清空原租约
+            var cfgPath = Path.Combine(tempRoot, "locked_cfg.json");
+            LocalBrowserConfigStore.RecordPortLease(9222, new BrowserPortLease
+            {
+                AccountId = 555,
+                LeaseToken = "tok-555",
+                IsShortcutLease = true,
+            }, cfgPath);
+            using (var lockFs = new FileStream(cfgPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Throws<IOException>(() => LocalBrowserConfigStore.Save(new LocalBrowserConfig(), cfgPath));
+            }
+            Assert.Equal(555, LocalBrowserConfigStore.TryGetPortLease(9222, cfgPath)?.AccountId);
+
+            // P2 回归：仅注册 Opera launcher.exe 且同目录存在 opera.exe 时，应替换为 opera.exe 而非丢弃
+            var opDir = Path.Combine(tempRoot, "OperaOnlyLauncher");
+            Directory.CreateDirectory(opDir);
+            var opExe = Path.Combine(opDir, "opera.exe");
+            var opLauncher = Path.Combine(opDir, "launcher.exe");
+            File.WriteAllBytes(opExe, Array.Empty<byte>());
+            File.WriteAllBytes(opLauncher, Array.Empty<byte>());
+            File.WriteAllBytes(Path.Combine(opDir, "chrome.dll"), Array.Empty<byte>());
+            var found = LocalBrowserCatalog.DetectInstalledBrowsers(
+                null,
+                new[] { new DiscoveredBrowserCandidate(opLauncher, "Opera", "registry") });
+            Assert.Contains(found, b => string.Equals(b.ExecutablePath, opExe, StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(found, b => string.Equals(b.ExecutablePath, opLauncher, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task AutoDiscoverEndpointAsync_RespectsPortFilter_SkipsDisallowedPort()
+    {
+        var port = AllocateFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    var ctx = await listener.GetContextAsync();
+                    var body = Encoding.UTF8.GetBytes(
+                        $"{{\"Browser\":\"Chrome/138\",\"User-Agent\":\"UA\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/1\"}}");
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.OutputStream.WriteAsync(body, cts.Token);
+                    ctx.Response.Close();
+                }
+                catch { break; }
+            }
+        }, cts.Token);
+
+        try
+        {
+            var matched = await LocalBrowserCatalog.AutoDiscoverEndpointAsync(port, cts.Token, portFilter: p => p == port);
+            Assert.NotNull(matched);
+            Assert.Equal(port, matched!.Port);
+
+            var filteredOut = await LocalBrowserCatalog.AutoDiscoverEndpointAsync(port, cts.Token, portFilter: p => false);
+            Assert.Null(filteredOut);
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverTask; } catch { }
+        }
+    }
+
     private static int AllocateFreePort()
     {
         using var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         l.Start();
         return ((IPEndPoint)l.LocalEndpoint).Port;
+    }
+}
+
+[CollectionDefinition("LocalBrowserStaticState", DisableParallelization = true)]
+public sealed class LocalBrowserStaticStateCollection { }
+
+[Collection("LocalBrowserStaticState")]
+public class LocalBrowserProtectedRootPolicyTest
+{
+    [Fact]
+    public void LocalBrowserConfigStore_PersistsHistoryRoots_AndLocalFilesPolicyBlocksBothReadAndParentMoveEnclosing()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "muse_browser_cfg_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Directory.CreateDirectory(tempRoot);
+            var cfgPath = Path.Combine(tempRoot, "local_browser_config.json");
+            var subParent = Path.Combine(tempRoot, "Sub");
+            var oldProfileRoot = Path.Combine(subParent, "OldProfiles");
+            var newProfileRoot = Path.Combine(tempRoot, "NewProfiles");
+            Directory.CreateDirectory(oldProfileRoot);
+            Directory.CreateDirectory(newProfileRoot);
+
+            var cfg = new LocalBrowserConfig
+            {
+                SelectedExecutablePath = @"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                CustomExecutablePath = @"D:\Custom\chrome.exe",
+                DebugPort = 9222,
+                StableProfileRoot = oldProfileRoot,
+                RestoreLastSession = true,
+                KeepBrowserRunningOnExit = false,
+            };
+            LocalBrowserConfigStore.Save(cfg, cfgPath);
+
+            // 切换到新目录后再恢复默认：历史仍存在的 oldProfileRoot 与 newProfileRoot 必须持续保留在 ProtectedProfileRoots 中
+            cfg.StableProfileRoot = newProfileRoot;
+            LocalBrowserConfigStore.Save(cfg, cfgPath);
+            cfg.StableProfileRoot = "";
+            LocalBrowserConfigStore.Save(cfg, cfgPath);
+
+            var loaded = LocalBrowserConfigStore.Load(cfgPath);
+            var allProtected = LocalBrowserConfigStore.CollectAllProtectedRoots(loaded);
+            Assert.Contains(allProtected, p => string.Equals(p, oldProfileRoot, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(allProtected, p => string.Equals(p, newProfileRoot, StringComparison.OrdinalIgnoreCase));
+
+            LocalBrowserCatalog.SetExtraProtectedProfileRoots(allProtected);
+            var policy = new LocalFilesPolicy(() => new LocalFilesNodeConfig
+            {
+                ScopeMode = LocalFilesScopeMode.AllowlistOnly,
+                AllowedFolders = new List<string> { tempRoot },
+            });
+
+            // 1. 禁止直接读写新旧任意自定义会话目录内文件
+            var oldSecret = Path.Combine(oldProfileRoot, "chrome_acct1", "session_note.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(oldSecret)!);
+            File.WriteAllText(oldSecret, "private");
+            var check = policy.ValidatePath(oldSecret);
+            Assert.Null(check.CanonicalPath);
+            Assert.Equal("permission_denied", check.ErrorCode);
+
+            // 2. P0 #3 回归：EnclosesProtectedRoot 必须拦截包裹自定义浏览器会话目录的父目录移动/删除
+            Assert.True(policy.EnclosesProtectedRoot(subParent));
+            Assert.True(policy.EnclosesProtectedRoot(tempRoot));
+        }
+        finally
+        {
+            LocalBrowserCatalog.SetExtraProtectedProfileRoots(null);
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
     }
 }
