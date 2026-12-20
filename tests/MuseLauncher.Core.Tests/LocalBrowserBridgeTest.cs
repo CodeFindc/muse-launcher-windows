@@ -985,6 +985,262 @@ public class LocalBrowserBridgeTest
         }
     }
 
+    [Fact]
+    public void BrowserDeviceCommandsCatalog_MatchesOfficialSchema_AndMergesIntoCapabilities()
+    {
+        var shared = new[]
+        {
+            new SharedBrowserTabSummary("tab-1", "GitHub\r\n`Inject`", "https://github.com/meta", true),
+            new SharedBrowserTabSummary("tab-2", "Docs", "https://example.com/docs", false),
+        };
+
+        var cmds = LocalBrowserCommandCatalog.BuildOfficialBrowserDeviceCommandsJson(shared, "Chrome/138");
+        Assert.Equal(LocalBrowserCommandCatalog.OfficialCommandNames.Count, cmds.Count);
+        foreach (var name in LocalBrowserCommandCatalog.OfficialCommandNames)
+        {
+            var spec = Assert.IsType<System.Text.Json.Nodes.JsonObject>(cmds[name]);
+            Assert.NotNull(spec["description"]);
+            Assert.NotNull(spec["required"]);
+            Assert.NotNull(spec["optional"]);
+            Assert.Equal(LocalBrowserCommandCatalog.BrowserCommandTimeoutMs, spec["timeout_ms"]!.GetValue<int>());
+        }
+
+        var obsDesc = cmds["browser.observe"]!["description"]!.GetValue<string>();
+        Assert.Contains("https://github.com/meta", obsDesc);
+        Assert.Contains("session_id=tab-1", obsDesc);
+        Assert.DoesNotContain("\n", obsDesc);
+        Assert.DoesNotContain("`", obsDesc);
+
+        var reg = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
+            "client-1", "Windows PC", extraDeviceCommands: cmds);
+        var devCmds = Assert.IsType<System.Text.Json.Nodes.JsonObject>(reg["capabilities"]!["device_commands"]);
+        Assert.True(devCmds.ContainsKey("files.list"));
+        Assert.True(devCmds.ContainsKey("browser.observe"));
+        Assert.True(devCmds.ContainsKey("browser.capture"));
+        Assert.Equal(LocalFilesCommandEngine.AllCommandNames.Count + LocalBrowserCommandCatalog.OfficialCommandNames.Count, devCmds.Count);
+    }
+
+    [Fact]
+    public void ParseRegisterCapabilitiesResponse_ParsesRejectedIdsFromRootAndNestedResult()
+    {
+        var advertised = new[] { "files.list", "browser.observe", "browser.click", "browser.capture" };
+
+        var (acc1, rej1) = MuseNodeProtocol.ParseRegisterCapabilitiesResponse(
+            "{\"ok\":true,\"rejected_ids\":[\"browser.capture\"]}", advertised);
+        Assert.Equal(3, acc1.Count);
+        Assert.Single(rej1);
+        Assert.Contains("browser.capture", rej1);
+        Assert.DoesNotContain("browser.capture", acc1);
+
+        var (acc2, rej2) = MuseNodeProtocol.ParseRegisterCapabilitiesResponse(
+            "{\"result\":{\"rejected_ids\":[\"browser.observe\",\"browser.click\"]}}", advertised);
+        Assert.Equal(2, acc2.Count);
+        Assert.Equal(2, rej2.Count);
+
+        var (acc3, rej3) = MuseNodeProtocol.ParseRegisterCapabilitiesResponse("{\"ok\":true}", advertised);
+        Assert.Equal(4, acc3.Count);
+        Assert.Empty(rej3);
+    }
+
+    [Fact]
+    public async Task CompanionService_EnforcesAccountIsolation_ApprovalGate_AndNativeCaptureAttachment()
+    {
+        var port = AllocateFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var tab1Id = "TAB-PUBLIC-1";
+        var tab2Id = "TAB-CHROME-INTERNAL";
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); }
+                catch { break; }
+
+                if (ctx.Request.IsWebSocketRequest)
+                {
+                    var wsCtx = await ctx.AcceptWebSocketAsync(null);
+                    _ = Task.Run(async () =>
+                    {
+                        var ws = wsCtx.WebSocket;
+                        var buf = new byte[64 * 1024];
+                        while (ws.State == WebSocketState.Open && !serverCts.IsCancellationRequested)
+                        {
+                            var res = await ws.ReceiveAsync(buf, serverCts.Token);
+                            if (res.MessageType == WebSocketMessageType.Close) break;
+                            var reqText = Encoding.UTF8.GetString(buf, 0, res.Count);
+                            using var doc = JsonDocument.Parse(reqText);
+                            var id = doc.RootElement.GetProperty("id").GetInt32();
+                            var method = doc.RootElement.GetProperty("method").GetString() ?? "";
+
+                            object resultObj;
+                            if (method == "Runtime.evaluate")
+                            {
+                                var expr = doc.RootElement.GetProperty("params").GetProperty("expression").GetString() ?? "";
+                                if (string.Equals(expr.Trim(), "location.href || ''", StringComparison.Ordinal))
+                                {
+                                    resultObj = new { result = new { value = "https://example.com/dashboard" } };
+                                }
+                                else
+                                {
+                                    var obsPayload = JsonSerializer.Serialize(new
+                                    {
+                                        url = "https://example.com/dashboard",
+                                        title = "Example Dashboard",
+                                        readyState = "complete",
+                                        text = "Welcome to Example",
+                                        elements = Array.Empty<object>(),
+                                    });
+                                    resultObj = new { result = new { value = obsPayload } };
+                                }
+                            }
+                            else if (method == "Page.captureScreenshot")
+                            {
+                                // 最小伪 JPEG 字节流用于校验二进制附件封包
+                                resultObj = new { data = Convert.ToBase64String(new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 }) };
+                            }
+                            else
+                            {
+                                resultObj = new { };
+                            }
+
+                            var reply = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { id, result = resultObj }));
+                            await ws.SendAsync(reply, WebSocketMessageType.Text, true, serverCts.Token);
+                        }
+                    }, serverCts.Token);
+                    continue;
+                }
+
+                var path = ctx.Request.Url?.AbsolutePath ?? "";
+                if (path == "/json/list" || path == "/json")
+                {
+                    var tabsJson = JsonSerializer.Serialize(new[]
+                    {
+                        new { id = tab1Id, type = "page", title = "Example Dashboard", url = "https://example.com/dashboard", webSocketDebuggerUrl = $"ws://127.0.0.1:{port}/devtools/page/{tab1Id}" },
+                        new { id = tab2Id, type = "page", title = "Settings", url = "chrome://settings", webSocketDebuggerUrl = $"ws://127.0.0.1:{port}/devtools/page/{tab2Id}" },
+                    });
+                    var bytes = Encoding.UTF8.GetBytes(tabsJson);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.OutputStream.WriteAsync(bytes, serverCts.Token);
+                    ctx.Response.Close();
+                }
+                else
+                {
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.Close();
+                }
+            }
+        }, serverCts.Token);
+
+        try
+        {
+            await using var companion = new LocalBrowserCompanionService();
+            var syncedAccounts = new List<long>();
+            companion.SharedCapabilitiesChangedAsync = id =>
+            {
+                lock (syncedAccounts) syncedAccounts.Add(id);
+                return Task.CompletedTask;
+            };
+
+            var ep = new CdpBrowserEndpoint(port, "Chrome/138", "Mozilla/5.0", $"ws://127.0.0.1:{port}/devtools/browser/1");
+            await companion.ConnectEndpointAsync(accountId: 101, ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: true, serverCts.Token);
+
+            // 1. 严格跨号隔离：仅账号 101 暴露 browser.* 能力，账号 202 返回 null 且执行被拒
+            Assert.NotNull(companion.BuildDeviceCommandsForAccount(101));
+            Assert.Null(companion.BuildDeviceCommandsForAccount(202));
+            Assert.True(companion.CanAccountInvoke(101));
+            Assert.False(companion.CanAccountInvoke(202));
+
+            var crossRes = await companion.ExecuteCommandForAccountAsync(
+                202, "Account B", "inv-cross", "browser.observe", new System.Text.Json.Nodes.JsonObject(), serverCts.Token);
+            Assert.False(crossRes.Ok);
+            Assert.Equal("permission_denied", crossRes.ErrorCode);
+
+            // 2. 禁止通过 SetTabAuthorized 授权受限 chrome:// 标签页
+            Assert.False(companion.SetTabAuthorized(101, tab2Id, true));
+            Assert.False(companion.Cdp.IsTabAuthorized(tab2Id));
+
+            // 3. 只读 browser.observe 自动放行，返回包含官方 session_id / tab_id
+            var obsRes = await companion.ExecuteCommandForAccountAsync(
+                101, "Account A", "inv-obs", "browser.observe", new System.Text.Json.Nodes.JsonObject(), serverCts.Token);
+            Assert.True(obsRes.Ok);
+            Assert.Equal(tab1Id, obsRes.Payload?["session_id"]?.GetValue<string>());
+
+            // 4. 审批策略验证（默认 ConfirmWrites）：未配置审批器时 browser.capture 拒绝；配置 AllowForTask 后放行并附带 JPEG 二进制附件
+            var deniedCap = await companion.ExecuteCommandForAccountAsync(
+                101, "Account A", "inv-cap-deny", "browser.capture", new System.Text.Json.Nodes.JsonObject(), serverCts.Token);
+            Assert.False(deniedCap.Ok);
+            Assert.Equal("permission_denied", deniedCap.ErrorCode);
+
+            var approvalCalls = 0;
+            companion.ApprovalHandler = (_, _) =>
+            {
+                Interlocked.Increment(ref approvalCalls);
+                return Task.FromResult(BrowserBridgeApprovalDecision.AllowForTask);
+            };
+            var okCap = await companion.ExecuteCommandForAccountAsync(
+                101, "Account A", "inv-cap-ok", "browser.capture", new System.Text.Json.Nodes.JsonObject(), serverCts.Token);
+            Assert.True(okCap.Ok);
+            Assert.Equal(1, approvalCalls);
+            Assert.NotNull(okCap.Files);
+            Assert.Single(okCap.Files!);
+            Assert.Equal("image/jpeg", okCap.Files![0].MimeType);
+            Assert.Equal(4, okCap.Files![0].Data.Length);
+
+            // 5 分钟任务放行期内二次调用无需再次审批
+            var okCap2 = await companion.ExecuteCommandForAccountAsync(
+                101, "Account A", "inv-cap-ok2", "browser.capture", new System.Text.Json.Nodes.JsonObject(), serverCts.Token);
+            Assert.True(okCap2.Ok);
+            Assert.Equal(1, approvalCalls);
+
+            // 5. Esc 紧急接管：立刻撤销任务放行并拦截后续操作
+            companion.PauseForUserTakeover();
+            Assert.False(companion.IsTaskGrantActive);
+            var pausedRes = await companion.ExecuteCommandForAccountAsync(
+                101, "Account A", "inv-paused", "browser.observe", new System.Text.Json.Nodes.JsonObject(), serverCts.Token);
+            Assert.False(pausedRes.Ok);
+            Assert.Equal("user_action_required", pausedRes.ErrorCode);
+
+            // 6. ResetSessionAsync 彻底撤销共享标签并清空能力
+            await companion.ResetSessionAsync("test reset");
+            Assert.Null(companion.BuildDeviceCommandsForAccount(101));
+            Assert.False(companion.CanAccountInvoke(101));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public void SideChatScripts_AndSharedTabMessages_CoverNativeAndFallbackModes()
+    {
+        var nativeMsg = LocalBrowserAgentProtocol.BuildSharedTabShareMessage(
+            "GitHub PR", "https://github.com/org/repo", "tab-42", "{}", "Chrome/138", nativeBrowserToolsReady: true, userNote: "帮我总结");
+        Assert.Contains("session_id：tab-42", nativeMsg);
+        Assert.Contains("browser.observe", nativeMsg);
+        Assert.DoesNotContain("muse-browser-v1", nativeMsg);
+
+        var fallbackMsg = LocalBrowserAgentProtocol.BuildSharedTabShareMessage(
+            "GitHub PR", "https://github.com/org/repo", "tab-42", "{\"url\":\"https://github.com/org/repo\"}", "Chrome/138", nativeBrowserToolsReady: false);
+        Assert.Contains("muse-browser-v1", fallbackMsg);
+        Assert.Contains("<untrusted_webpage_data>", fallbackMsg);
+
+        Assert.Contains("hatch-toggle-side-chats", LocalBrowserAgentProtocol.BuildToggleSideChatsScript());
+        Assert.Contains("/thread/new", LocalBrowserAgentProtocol.BuildStartNewSideChatScript());
+        Assert.Contains("https://muse.ai/", LocalBrowserAgentProtocol.BuildSwitchToMainChatScript());
+        Assert.Contains("new_side_chat", LocalBrowserAgentProtocol.BuildReadChatContextScript());
+        Assert.Contains("/thread/new", LocalBrowserAgentProtocol.BuildMuseReplyObserverScript("nonce-test"));
+        Assert.Contains("pickComposer", LocalBrowserAgentProtocol.BuildSendChatMessageScript("hi", true));
+    }
+
     private static int AllocateFreePort()
     {
         using var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);

@@ -116,8 +116,19 @@ public static class MuseNodeProtocol
         string version = ClientVersion,
         string? homeHint = null,
         bool allowlistOnly = false,
-        IReadOnlyList<string>? allowedFolders = null)
+        IReadOnlyList<string>? allowedFolders = null,
+        JsonObject? extraDeviceCommands = null)
     {
+        var deviceCommands = LocalFilesCommandEngine.BuildOfficialDeviceCommandsJson(homeHint, allowlistOnly, allowedFolders);
+        if (extraDeviceCommands != null)
+        {
+            foreach (var kv in extraDeviceCommands)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                    deviceCommands[kv.Key] = kv.Value.DeepClone();
+            }
+        }
+
         return new JsonObject
         {
             ["client_id"] = clientId,
@@ -135,10 +146,46 @@ public static class MuseNodeProtocol
             ["capabilities"] = new JsonObject
             {
                 ["data_sources"] = new JsonObject(),
-                ["device_commands"] = LocalFilesCommandEngine.BuildOfficialDeviceCommandsJson(homeHint, allowlistOnly, allowedFolders),
+                ["device_commands"] = deviceCommands,
                 ["hatch_app_commands"] = new JsonObject(),
             },
         };
+    }
+
+    /// <summary>
+    /// 解析 /client/register-capabilities 响应体中的 rejected_ids（兼容根级与 result 子对象），
+    /// 准确计算服务端实际接受的 device_commands 列表与被拒命令集合。
+    /// </summary>
+    public static (IReadOnlyList<string> AcceptedIds, IReadOnlyList<string> RejectedIds) ParseRegisterCapabilitiesResponse(
+        string? responseText,
+        IEnumerable<string> advertisedCommandIds)
+    {
+        var advertised = advertisedCommandIds?
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.Ordinal)
+            .ToList() ?? new List<string>();
+        var rejected = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(responseText))
+        {
+            try
+            {
+                if (JsonNode.Parse(responseText) is JsonObject root)
+                {
+                    var src = root["result"] as JsonObject ?? root;
+                    if (src["rejected_ids"] is JsonArray rejArr)
+                    {
+                        foreach (var item in rejArr)
+                        {
+                            if (item is JsonValue jv && jv.TryGetValue<string>(out var id) && !string.IsNullOrWhiteSpace(id))
+                                rejected.Add(id.Trim());
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+        var accepted = advertised.Where(id => !rejected.Contains(id)).ToList();
+        return (accepted, rejected.ToList());
     }
 
     public static MuseNodeInvokeEnvelope? TryParseClientInvoke(JsonObject evt)
@@ -513,6 +560,8 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
     public MuseNodeConnectionState State => (MuseNodeConnectionState)Volatile.Read(ref stateCode);
     public string StatusMessage { get; private set; } = "未连接";
     public int RegisteredCommandCount { get; private set; }
+    public int AcceptedBrowserCommandCount { get; private set; }
+    public IReadOnlyList<string> RejectedBrowserCommandIds { get; private set; } = Array.Empty<string>();
     public int InvocationsServed => Volatile.Read(ref invocationsServed);
     public long ActiveAccountId => currentEndpoint?.AccountId ?? -1;
     public string ActiveAccountName => currentEndpoint?.AccountName ?? "";
@@ -526,6 +575,9 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
 
     /// <summary>当需要人工审批写/删等操作时由 UI 注入异步审批器；未注入时默认拒绝需审批的操作。</summary>
     public Func<LocalFileApprovalRequest, CancellationToken, Task<LocalFileApprovalDecision>>? ApprovalHandler { get; set; }
+
+    /// <summary>可选的本地外部浏览器桥接器：仅对当前共享了标签页的绑定账号动态注册与执行 browser.* 命令。</summary>
+    public IMuseBrowserCommandBridge? BrowserBridge { get; set; }
 
     public MuseFilesNodeClient(Func<LocalFilesNodeConfig> configProvider, LocalFilesCommandEngine? customEngine = null)
     {
@@ -646,6 +698,8 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         }
         currentEndpoint = null;
         RegisteredCommandCount = 0;
+        AcceptedBrowserCommandCount = 0;
+        RejectedBrowserCommandIds = Array.Empty<string>();
         SetState(MuseNodeConnectionState.Stopped, "已停止本地文件节点");
     }
 
@@ -682,6 +736,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             if (noise == null || ep == null) return false;
             pendingReregister = false;
             var snap = engine.Policy.CaptureSnapshot();
+            var browserCmds = BrowserBridge?.BuildDeviceCommandsForAccount(ep.AccountId);
             var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
                 ep.ClientId,
                 ResolveDisplayName(ep),
@@ -689,7 +744,10 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                 MuseNodeProtocol.ClientVersion,
                 engine.Policy.HomeDirectory,
                 snap.ScopeMode == LocalFilesScopeMode.AllowlistOnly,
-                snap.DisplayAllowedDirs);
+                snap.DisplayAllowedDirs,
+                browserCmds);
+            var advertisedIds = (regPayload["capabilities"]?["device_commands"] as JsonObject)?.Select(kv => kv.Key).ToList()
+                ?? new List<string>();
             var resp = await noise.RequestOnOpenAsync(
                 "POST",
                 MuseNodeProtocol.PathRegisterCapabilities,
@@ -697,6 +755,10 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                 Encoding.UTF8.GetBytes(regPayload.ToJsonString()),
                 timeoutCts.Token,
                 allowReconnect: false).ConfigureAwait(false);
+            if (resp.Ok)
+            {
+                UpdateCapabilityRegistrationStats(resp.Text(), advertisedIds, noise.ProxyMode);
+            }
             return resp.Ok;
         }
         catch
@@ -733,6 +795,8 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                         {
                             currentEndpoint = null;
                             RegisteredCommandCount = 0;
+                            AcceptedBrowserCommandCount = 0;
+                            RejectedBrowserCommandIds = Array.Empty<string>();
                             RevokeTaskGrant();
                             SetState(MuseNodeConnectionState.Stopped, "账号凭据或代理策略已变化，已停止本地文件节点自动重连");
                             return;
@@ -749,6 +813,8 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                         {
                             currentEndpoint = null;
                             RegisteredCommandCount = 0;
+                            AcceptedBrowserCommandCount = 0;
+                            RejectedBrowserCommandIds = Array.Empty<string>();
                             RevokeTaskGrant();
                             SetState(MuseNodeConnectionState.Unpaired, "服务端已移除此节点配对，需重新手动连接");
                         }
@@ -855,13 +921,15 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             }
             subscribeStreamId = sid;
 
-            // 2. POST /client/register-capabilities 注册全部 13 项 files.* 工具（同步当前白名单/授权目录提示，受 reregisterGate 串行保护）
+            // 2. POST /client/register-capabilities 注册 files.* 与（若当前账号已共享标签的）browser.* 工具，受 reregisterGate 串行保护
             NativeNoiseClient.HttpResult regResp;
+            List<string> advertisedIds;
             await reregisterGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 pendingReregister = false;
                 var regSnap = engine.Policy.CaptureSnapshot();
+                var browserCmds = BrowserBridge?.BuildDeviceCommandsForAccount(ep.AccountId);
                 var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
                     ep.ClientId,
                     ResolveDisplayName(ep),
@@ -869,7 +937,10 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                     MuseNodeProtocol.ClientVersion,
                     engine.Policy.HomeDirectory,
                     regSnap.ScopeMode == LocalFilesScopeMode.AllowlistOnly,
-                    regSnap.DisplayAllowedDirs);
+                    regSnap.DisplayAllowedDirs,
+                    browserCmds);
+                advertisedIds = (regPayload["capabilities"]?["device_commands"] as JsonObject)?.Select(kv => kv.Key).ToList()
+                    ?? new List<string>();
 
                 regResp = await noise.RequestOnOpenAsync(
                     "POST",
@@ -895,9 +966,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
                 return (SessionEndReason.Disconnected, null);
 
-            RegisteredCommandCount = LocalFilesCommandEngine.AllCommandNames.Count;
-            SetState(MuseNodeConnectionState.Registered,
-                $"已注册原生文件节点（{RegisteredCommandCount} 项 files.* 工具在线 · 代理: {noise.ProxyMode}）");
+            UpdateCapabilityRegistrationStats(regResp.Text(), advertisedIds, noise.ProxyMode);
             if (pendingReregister && tracker.TryAcquireWorker())
             {
                 _ = Task.Run(async () =>
@@ -962,61 +1031,79 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         var targetPath = ExtractTargetForAudit(invoke.Args);
         try
         {
-            var cfg = configProvider().Clone();
-            var needApproval = LocalFilesPolicy.RequiresApproval(invoke.Command, cfg, IsTaskGrantActive);
-            if (needApproval)
+            if (LocalBrowserCommandCatalog.IsBrowserCommand(invoke.Command))
             {
-                var handler = ApprovalHandler;
-                if (handler == null)
+                var bBridge = BrowserBridge;
+                if (bBridge == null || !bBridge.CanAccountInvoke(ep.AccountId))
                 {
-                    result = LocalFileCommandResult.Fail("permission_denied", "File operation requires user approval in Muse Launcher.");
+                    result = LocalFileCommandResult.Fail(
+                        "permission_denied",
+                        "No shared local browser tab is connected for this account. Share a browser tab in Muse Launcher first.");
                 }
                 else
                 {
-                    var req = new LocalFileApprovalRequest(
-                        invoke.InvokeId,
-                        invoke.Command,
-                        engine.DescribeAction(invoke.Command, invoke.Args),
-                        invoke.Args.ToJsonString(),
-                        invoke.Command == "files.delete",
-                        ep.AccountId,
-                        ep.AccountName);
-
-                    using var approveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    approveCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp((invoke.ServerTimeoutMs ?? 90_000) / 1000 - 5, 15, 100)));
-                    LocalFileApprovalDecision decision;
-                    try
-                    {
-                        decision = await handler(req, approveCts.Token).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        decision = LocalFileApprovalDecision.Deny;
-                    }
-
-                    // 审批返回后复验 sessionGeneration，防止切号/断连后旧审批弹窗放行
-                    if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
-                    {
-                        result = LocalFileCommandResult.Fail("cancelled", "Session changed before approval completed.");
-                    }
-                    else if (decision == LocalFileApprovalDecision.Deny)
-                    {
-                        result = LocalFileCommandResult.Fail("permission_denied", "The user declined this local file operation.");
-                    }
-                    else
-                    {
-                        if (decision == LocalFileApprovalDecision.AllowForTask && invoke.Command != "files.delete")
-                        {
-                            lock (stateLock) taskGrantUntilUtc = DateTimeOffset.UtcNow + TaskGrantDuration;
-                            TaskGrantChanged?.Invoke();
-                        }
-                        result = await engine.ExecuteAsync(invoke.Command, invoke.Args, vmBridge, ct).ConfigureAwait(false);
-                    }
+                    result = await bBridge.ExecuteCommandForAccountAsync(
+                        ep.AccountId, ep.AccountName, invoke.InvokeId, invoke.Command, invoke.Args, ct).ConfigureAwait(false);
                 }
             }
             else
             {
-                result = await engine.ExecuteAsync(invoke.Command, invoke.Args, vmBridge, ct).ConfigureAwait(false);
+                var cfg = configProvider().Clone();
+                var needApproval = LocalFilesPolicy.RequiresApproval(invoke.Command, cfg, IsTaskGrantActive);
+                if (needApproval)
+                {
+                    var handler = ApprovalHandler;
+                    if (handler == null)
+                    {
+                        result = LocalFileCommandResult.Fail("permission_denied", "File operation requires user approval in Muse Launcher.");
+                    }
+                    else
+                    {
+                        var req = new LocalFileApprovalRequest(
+                            invoke.InvokeId,
+                            invoke.Command,
+                            engine.DescribeAction(invoke.Command, invoke.Args),
+                            invoke.Args.ToJsonString(),
+                            invoke.Command == "files.delete",
+                            ep.AccountId,
+                            ep.AccountName);
+
+                        using var approveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        approveCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp((invoke.ServerTimeoutMs ?? 90_000) / 1000 - 5, 15, 100)));
+                        LocalFileApprovalDecision decision;
+                        try
+                        {
+                            decision = await handler(req, approveCts.Token).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            decision = LocalFileApprovalDecision.Deny;
+                        }
+
+                        // 审批返回后复验 sessionGeneration，防止切号/断连后旧审批弹窗放行
+                        if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
+                        {
+                            result = LocalFileCommandResult.Fail("cancelled", "Session changed before approval completed.");
+                        }
+                        else if (decision == LocalFileApprovalDecision.Deny)
+                        {
+                            result = LocalFileCommandResult.Fail("permission_denied", "The user declined this local file operation.");
+                        }
+                        else
+                        {
+                            if (decision == LocalFileApprovalDecision.AllowForTask && invoke.Command != "files.delete")
+                            {
+                                lock (stateLock) taskGrantUntilUtc = DateTimeOffset.UtcNow + TaskGrantDuration;
+                                TaskGrantChanged?.Invoke();
+                            }
+                            result = await engine.ExecuteAsync(invoke.Command, invoke.Args, vmBridge, ct).ConfigureAwait(false);
+                        }
+                    }
+                }
+                else
+                {
+                    result = await engine.ExecuteAsync(invoke.Command, invoke.Args, vmBridge, ct).ConfigureAwait(false);
+                }
             }
         }
         catch (Exception ex)
@@ -1104,9 +1191,26 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
         StateChanged?.Invoke(state, msg);
     }
 
+    private void UpdateCapabilityRegistrationStats(string? responseText, IReadOnlyList<string> advertisedIds, string proxyMode)
+    {
+        var (accepted, rejected) = MuseNodeProtocol.ParseRegisterCapabilitiesResponse(responseText, advertisedIds);
+        var browserAccepted = accepted.Count(LocalBrowserCommandCatalog.IsBrowserCommand);
+        var browserRejected = rejected.Where(LocalBrowserCommandCatalog.IsBrowserCommand).ToList();
+        var filesAccepted = accepted.Count(id => id.StartsWith("files.", StringComparison.OrdinalIgnoreCase));
+
+        RegisteredCommandCount = accepted.Count;
+        AcceptedBrowserCommandCount = browserAccepted;
+        RejectedBrowserCommandIds = browserRejected;
+
+        var summary = browserAccepted > 0
+            ? $"已注册原生节点（{filesAccepted} files.* + {browserAccepted} browser.* 在线 · 代理: {proxyMode}）"
+            : $"已注册原生文件节点（{filesAccepted} 项 files.* 工具在线 · 代理: {proxyMode}）";
+        SetState(MuseNodeConnectionState.Registered, summary);
+    }
+
     private static string ExtractTargetForAudit(JsonObject args)
     {
-        foreach (var k in new[] { "path", "from_path", "vm_path", "paths_json" })
+        foreach (var k in new[] { "path", "from_path", "vm_path", "paths_json", "url", "ref", "tab_id", "session_id" })
         {
             if (args.TryGetPropertyValue(k, out var n) && n is JsonValue jv && jv.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
                 return s.Length > 120 ? s[..120] + "…" : s;
@@ -1147,6 +1251,23 @@ public sealed class MuseFilesNodePool : IAsyncDisposable
     /// <summary>统一审批回调（转发每个账号的独立 LocalFileApprovalRequest，携带 AccountId / AccountName）。</summary>
     public Func<LocalFileApprovalRequest, CancellationToken, Task<LocalFileApprovalDecision>>? ApprovalHandler { get; set; }
 
+    private IMuseBrowserCommandBridge? browserBridge;
+
+    /// <summary>可选的本地外部浏览器桥接器（注入给池内每个账号的 MuseFilesNodeClient，严格按 accountId 隔离）。</summary>
+    public IMuseBrowserCommandBridge? BrowserBridge
+    {
+        get => Volatile.Read(ref browserBridge);
+        set
+        {
+            Volatile.Write(ref browserBridge, value);
+            lock (poolGate)
+            {
+                foreach (var c in clients.Values)
+                    c.BrowserBridge = value;
+            }
+        }
+    }
+
     public event Action<long, MuseNodeConnectionState, string>? AccountStateChanged;
     public event Action<LocalFileAuditEntry>? AuditLogged;
     public event Action<long>? AccountTaskGrantChanged;
@@ -1177,6 +1298,7 @@ public sealed class MuseFilesNodePool : IAsyncDisposable
                     var h = ApprovalHandler;
                     return h != null ? h(req, ct) : Task.FromResult(LocalFileApprovalDecision.Deny);
                 },
+                BrowserBridge = BrowserBridge,
             };
             created.StateChanged += (st, msg) => AccountStateChanged?.Invoke(accountId, st, msg);
             created.TaskGrantChanged += () => AccountTaskGrantChanged?.Invoke(accountId);
@@ -1319,6 +1441,19 @@ public sealed class MuseFilesNodePool : IAsyncDisposable
         List<MuseFilesNodeClient> snap;
         lock (poolGate) snap = clients.Values.ToList();
         foreach (var c in snap) c.RevokeTaskGrant();
+    }
+
+    public int GetAcceptedBrowserCommandCount(long accountId)
+        => GetClient(accountId)?.AcceptedBrowserCommandCount ?? 0;
+
+    public IReadOnlyList<string> GetRejectedBrowserCommandIds(long accountId)
+        => GetClient(accountId)?.RejectedBrowserCommandIds ?? Array.Empty<string>();
+
+    public Task<bool> ReregisterAccountCapabilitiesAsync(long accountId, CancellationToken ct = default)
+    {
+        var c = GetClient(accountId);
+        if (c == null || c.IsRetired) return Task.FromResult(false);
+        return c.ReregisterCapabilitiesAsync(ct);
     }
 
     public async Task<int> ReregisterAllCapabilitiesAsync(CancellationToken ct = default)

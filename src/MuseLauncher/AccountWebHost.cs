@@ -1451,6 +1451,77 @@ public sealed class AccountWebHost : IAsyncDisposable
         catch { }
     }
 
+    /// <summary>在当前 muse.ai 账号页切回主聊天（/）。</summary>
+    public async Task<string> SwitchToMainChatAsync()
+    {
+        if (disposing || Control.CoreWebView2 == null) return "unavailable";
+        if (!MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source))
+        {
+            Navigate(StartUrl);
+            return "navigated_main";
+        }
+        try
+        {
+            var raw = await Control.CoreWebView2.ExecuteScriptAsync(LocalBrowserAgentProtocol.BuildSwitchToMainChatScript());
+            return string.IsNullOrWhiteSpace(raw) ? "err" : raw.Trim().Trim('"');
+        }
+        catch { return "err"; }
+    }
+
+    /// <summary>打开/收起 muse.ai 原生「聊天与旁聊（Side chats）」列表抽屉，方便自由选择任意旁聊。</summary>
+    public async Task<string> ToggleSideChatsDrawerAsync()
+    {
+        if (disposing || Control.CoreWebView2 == null) return "unavailable";
+        if (!MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source)) return "not_muse";
+        try
+        {
+            var raw = await Control.CoreWebView2.ExecuteScriptAsync(LocalBrowserAgentProtocol.BuildToggleSideChatsScript());
+            return string.IsNullOrWhiteSpace(raw) ? "err" : raw.Trim().Trim('"');
+        }
+        catch { return "err"; }
+    }
+
+    /// <summary>在当前 muse.ai 账号页一键新建旁聊（/thread/new），专门用于操作共享浏览器标签页而不打扰主聊天。</summary>
+    public async Task<string> StartNewSideChatAsync()
+    {
+        if (disposing || Control.CoreWebView2 == null) return "unavailable";
+        if (!MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source))
+        {
+            Navigate("https://muse.ai/thread/new");
+            return "navigated_new_thread";
+        }
+        try
+        {
+            var raw = await Control.CoreWebView2.ExecuteScriptAsync(LocalBrowserAgentProtocol.BuildStartNewSideChatScript());
+            return string.IsNullOrWhiteSpace(raw) ? "err" : raw.Trim().Trim('"');
+        }
+        catch { return "err"; }
+    }
+
+    /// <summary>读取当前 muse.ai 会话类型（main / side_chat / new_side_chat / other）及标题。</summary>
+    public async Task<(string Kind, string Path, string Title)> ReadChatContextAsync()
+    {
+        if (disposing || Control.CoreWebView2 == null || !MuseUrlHelper.IsMusePage(Control.CoreWebView2.Source))
+            return ("other", "", "");
+        try
+        {
+            var raw = await Control.CoreWebView2.ExecuteScriptAsync(LocalBrowserAgentProtocol.BuildReadChatContextScript());
+            if (string.IsNullOrWhiteSpace(raw) || raw == "null") return ("other", "", "");
+            var json = JsonSerializer.Deserialize<string>(raw) ?? "";
+            if (string.IsNullOrWhiteSpace(json)) return ("other", "", "");
+            using var doc = JsonDocument.Parse(json);
+            var r = doc.RootElement;
+            var kind = r.TryGetProperty("kind", out var k) ? (k.GetString() ?? "other") : "other";
+            var path = r.TryGetProperty("path", out var p) ? (p.GetString() ?? "") : "";
+            var title = r.TryGetProperty("title", out var t) ? (t.GetString() ?? "") : "";
+            return (kind, path, title);
+        }
+        catch
+        {
+            return ("other", "", "");
+        }
+    }
+
     private async Task ScheduleMuseAvatarExtractAsync()
     {
         foreach (var delayMs in new[] { 1500, 4500 })

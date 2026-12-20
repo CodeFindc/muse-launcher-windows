@@ -333,6 +333,7 @@ public partial class MainWindow : Window
         BtnClearAllTasks.Foreground = palette.SecondaryText;
         ApplySharedSpaceTheme();
         ApplyMergedPoolTheme();
+        ApplyBrowserCompanionTheme();
         RenderDrawerTabsAndPanels();
 
         IconLock.Foreground = palette.MutedText;
@@ -775,7 +776,7 @@ public partial class MainWindow : Window
                     return a == null ? null : ((a.Proxy ?? "").Trim(), a.ForceProxy);
                 });
                 foreach (var sid in staleIds)
-                    localBrowserWindow?.OnAccountInvalidated(sid);
+                    OnBrowserCompanionAccountInvalidated(sid);
                 _ = RestartOrStopFilesNodeForProxyOrAccountChangeAsync(affectedAccountId: null);
             });
     }
@@ -1283,7 +1284,7 @@ public partial class MainWindow : Window
         RenderSharedSpace();
         RefreshMergedPoolBar();
         RefreshVisibleState();
-        localBrowserWindow?.SyncActiveAccountHeader();
+        OnBrowserCompanionAccountChanged();
         OnActiveAccountChangedForFilesNode(id);
         _ = HideSplashAfterDelayAsync(id, version, SplashTimeoutMs);
         try
@@ -1329,7 +1330,7 @@ public partial class MainWindow : Window
             viewState.BindHost(id, version);
             viewState.SetError(id, version, null);
             RefreshVisibleState();
-            localBrowserWindow?.SyncActiveAccountHeader();
+            OnBrowserCompanionAccountChanged();
             if (!host.HasNavigated) host.Navigate(startUrl);
             else if (host.Errored || reload) host.Reload();
             else _ = HideSplashAfterDelayAsync(id, version,
@@ -1414,7 +1415,7 @@ public partial class MainWindow : Window
             {
                 await sessions.InvalidateAsync(id);
                 LocalBrowserCatalog.CloseLaunchedBrowsersForAccount(id);
-                localBrowserWindow?.OnAccountInvalidated(id);
+                OnBrowserCompanionAccountInvalidated(id);
                 await RestartOrStopFilesNodeForProxyOrAccountChangeAsync(id, deleted: true);
                 // 落盘成功后才删目录，保存失败不会留下“账号仍在、登录数据已删”的状态。
                 store.Remove(id);
@@ -1515,6 +1516,7 @@ public partial class MainWindow : Window
         closing = true;
         idleSuspendTimer.Stop();
         lifetime.Cancel();
+        StopBrowserCompanionOnClose();
         StopLocalFilesNodeOnClose();
         transition?.Cancel();
         viewState.Close();
@@ -1755,8 +1757,14 @@ public partial class MainWindow : Window
         toolbox.Click += (_, _) => OpenAccountToolbox(account);
         menu.Items.Add(toolbox);
 
-        var localBrowser = new MenuItem { Header = "🌐 本地浏览器接管 (Chrome / Edge 联动)" };
-        localBrowser.Click += (_, _) => OpenLocalBrowserCompanion();
+        var localBrowser = new MenuItem { Header = "🌐 本地浏览器伴侣（旁聊 + 共享标签）" };
+        localBrowser.Click += async (_, _) =>
+        {
+            if (store.GetCurrentId() != account.Id)
+                await SwitchTo(account.Id, animate: true);
+            ToggleBrowserCompanionBar(forceVisible: true);
+            OpenLocalBrowserCompanionWindow();
+        };
         menu.Items.Add(localBrowser);
 
         var localFiles = new MenuItem { Header = "📂 本地文件节点 (Muse 6.20 原生协议)" };
@@ -1868,7 +1876,7 @@ public partial class MainWindow : Window
         {
             await sessions.InvalidateAsync(id);
             LocalBrowserCatalog.CloseLaunchedBrowsersForAccount(id);
-            localBrowserWindow?.OnAccountInvalidated(id);
+            OnBrowserCompanionAccountInvalidated(id);
             await RestartOrStopFilesNodeForProxyOrAccountChangeAsync(id, deleted: false);
         }
         finally { changingAccounts.Remove(id); }
@@ -1951,7 +1959,8 @@ public partial class MainWindow : Window
         else if (key == Key.F11) { SetFullscreen(!fullscreen); e.Handled = true; }
         else if (key == Key.Escape)
         {
-            if (editId > 0) { editId = -1; RenderAccounts(); e.Handled = true; }
+            if (TryHandleBrowserEscapeTakeover()) { e.Handled = true; }
+            else if (editId > 0) { editId = -1; RenderAccounts(); e.Handled = true; }
             else if (fullscreen) { SetFullscreen(false); e.Handled = true; }
             else if (DrawerContent.Visibility == Visibility.Visible) { CloseDrawer(); e.Handled = true; }
         }

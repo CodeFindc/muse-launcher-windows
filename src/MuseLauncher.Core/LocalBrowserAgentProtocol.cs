@@ -30,7 +30,8 @@ public sealed record BrowserActionResult(
     string Summary,
     string PayloadJson,
     byte[]? ScreenshotPng = null,
-    string? Error = null);
+    string? Error = null,
+    string? ScreenshotMimeType = null);
 
 public sealed record BrowserActivityLogEntry(
     DateTimeOffset TimestampUtc,
@@ -73,6 +74,7 @@ public static class LocalBrowserAgentProtocol
         "browser.history",
         "browser.reload",
         "browser.screenshot",
+        "browser.capture",
     };
 
     private static readonly HashSet<string> ReadOnlyCommands = new(StringComparer.OrdinalIgnoreCase)
@@ -380,7 +382,7 @@ public static class LocalBrowserAgentProtocol
             "browser.history" => "浏览器历史前进/后退",
             "browser.reload" => "刷新当前页面",
             "browser.close" => "关闭当前授权标签",
-            "browser.screenshot" => "截取当前页面屏幕截图",
+            "browser.screenshot" or "browser.capture" => "截取当前页面屏幕截图",
             "browser.tabs" => "查看已授权标签列表",
             "browser.switch_tab" => $"切换到已授权标签 {ArgStr("tab_id")}",
             "browser.status" => "查看当前接管状态",
@@ -484,6 +486,107 @@ public static class LocalBrowserAgentProtocol
         sb.AppendLine("</untrusted_webpage_data>");
         return sb.ToString();
     }
+
+    /// <summary>
+    /// 仿 Muse from Meta 插件「共享此标签」消息构造：
+    /// - 当原生 Noise browser.* 工具已被 VM 接受时，仅附带简洁的共享标签卡片提示（提示可直接调用 browser.* 工具，零冗长代码块提示词）；
+    /// - 当原生 browser.* 工具尚未就绪或被 VM 拒绝时，自动附带脱敏快照与兼容操控协议兜底。
+    /// </summary>
+    public static string BuildSharedTabShareMessage(
+        string tabTitle,
+        string tabUrl,
+        string tabId,
+        string observationJson,
+        string browserLabel,
+        bool nativeBrowserToolsReady,
+        string? userNote = null,
+        int maxAutoSteps = 20)
+    {
+        var cleanTitle = SanitizeUntrustedSingleLine(tabTitle, 100);
+        var cleanUrl = SanitizeUntrustedSingleLine(tabUrl, 200);
+        var cleanLabel = SanitizeUntrustedSingleLine(browserLabel, 60);
+        if (nativeBrowserToolsReady)
+        {
+            var sb = new StringBuilder(1024);
+            sb.AppendLine($"[已共享本地浏览器标签 · {cleanLabel}]");
+            sb.AppendLine($"标题：{cleanTitle}");
+            sb.AppendLine($"网址：{cleanUrl}");
+            if (!string.IsNullOrWhiteSpace(tabId))
+                sb.AppendLine($"session_id：{SanitizeUntrustedSingleLine(tabId, 80)}");
+            sb.AppendLine("你现在可以直接使用已注册的本地浏览器工具（browser.observe / browser.click / browser.fill / browser.navigate / browser.scroll / browser.capture 等）操作此共享标签页。");
+            if (!string.IsNullOrWhiteSpace(userNote))
+            {
+                sb.AppendLine();
+                sb.AppendLine(userNote.Trim());
+            }
+            return sb.ToString();
+        }
+
+        var goal = string.IsNullOrWhiteSpace(userNote)
+            ? $"我已共享浏览器标签页「{cleanTitle}」（{cleanUrl}），请先查看当前页面内容并等待或按我接下来的指令操作此标签页。"
+            : userNote.Trim();
+        return BuildTaskBootstrapPrompt(goal, observationJson, browserLabel, maxAutoSteps);
+    }
+
+    /// <summary>打开/收起 muse.ai 原生「聊天与旁聊（Side chats）」切换抽屉。</summary>
+    public static string BuildToggleSideChatsScript() => """
+(function(){
+  try{
+    var h=(location&&location.hostname||'').toLowerCase();
+    if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return 'wrong_host';
+    var btn=document.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
+    if(btn){btn.click();return 'clicked_trigger';}
+    window.dispatchEvent(new Event('hatch-toggle-side-chats'));
+    return 'dispatched_event';
+  }catch(e){return 'err:'+String(e);}
+})();
+""";
+
+    /// <summary>在 muse.ai 内一键创建并进入「新旁聊（/thread/new）」，与官方 Muse from Meta 插件一致。</summary>
+    public static string BuildStartNewSideChatScript() => """
+(function(){
+  try{
+    var h=(location&&location.hostname||'').toLowerCase();
+    if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return 'wrong_host';
+    var compose=document.querySelector('[data-testid="hatch-chat-compose"]');
+    if(compose){compose.click();return 'clicked_compose';}
+    if(location.pathname==='/thread/new')return 'already_new_thread';
+    location.assign('https://muse.ai/thread/new');
+    return 'navigated_new_thread';
+  }catch(e){return 'err:'+String(e);}
+})();
+""";
+
+    /// <summary>在 muse.ai 内一键切回「主聊天（/）」。</summary>
+    public static string BuildSwitchToMainChatScript() => """
+(function(){
+  try{
+    var h=(location&&location.hostname||'').toLowerCase();
+    if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return 'wrong_host';
+    if(location.pathname==='/')return 'already_main';
+    location.assign('https://muse.ai/');
+    return 'navigated_main';
+  }catch(e){return 'err:'+String(e);}
+})();
+""";
+
+    /// <summary>读取当前 muse.ai 页面处于主聊天还是旁聊，并返回简洁状态 JSON。</summary>
+    public static string BuildReadChatContextScript() => """
+(function(){
+  try{
+    var h=(location&&location.hostname||'').toLowerCase();
+    if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return JSON.stringify({kind:'other',path:location.pathname||'',title:''});
+    var p=String(location.pathname||'/');
+    var kind='other';
+    if(p==='/'||p==='')kind='main';
+    else if(p==='/thread/new')kind='new_side_chat';
+    else if(p.indexOf('/thread/')===0)kind='side_chat';
+    var trigger=document.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
+    var title=(trigger&&trigger.textContent?trigger.textContent.trim():'')||String(document.title||'').trim();
+    return JSON.stringify({kind:kind,path:p,title:title.slice(0,80)});
+  }catch(e){return JSON.stringify({kind:'other',path:'',title:''});}
+})();
+""";
 
     /// <summary>
     /// 顶层 HTTPS muse.ai 专用助手消息观察器：
@@ -595,9 +698,11 @@ public static class LocalBrowserAgentProtocol
   function checkRouteChange(){
     var cur=String(location.href||'');
     if(cur!==lastHref){
+      var prev=lastHref;
       lastHref=cur;
-      // 空白新对话发完首条委派后 SPA pushState 到 /c/<id>：放行单次新建会话过渡，不进入 2.5s 静默冷却
-      if(Date.now()<allowBlankRouteTransitionUntil&&seenCountAtSeed===0){
+      // 空白新对话或新旁聊(/thread/new -> /thread/<id>)发完首条指令后 SPA pushState 过渡：放行单次新建会话，不进入 2.5s 静默冷却
+      var isNewSideChatCommit=prev.indexOf('/thread/new')>=0&&cur.indexOf('/thread/')>=0;
+      if((Date.now()<allowBlankRouteTransitionUntil&&seenCountAtSeed===0)||isNewSideChatCommit){
         allowBlankRouteTransitionUntil=0;
         return false;
       }
@@ -709,7 +814,7 @@ public static class LocalBrowserAgentProtocol
 """;
     }
 
-    /// <summary>向 muse.ai 当前聊天输入框注入文本，并在 autoSubmit=true 时自动触发发送按钮。</summary>
+    /// <summary>向 muse.ai 当前活跃聊天输入框（兼容主聊天与旁聊 /thread/*）注入文本，并在 autoSubmit=true 时自动触发发送按钮。</summary>
     public static string BuildSendChatMessageScript(string text, bool autoSubmit)
     {
         var jsText = JsonSerializer.Serialize(text ?? "");
@@ -720,14 +825,27 @@ public static class LocalBrowserAgentProtocol
     var h=(location&&location.hostname||'').toLowerCase();
     if(h!=='muse.ai'&&!h.endsWith('.muse.ai'))return 'wrong_host';
     var txt={{jsText}};
-    var ta=document.querySelector('textarea:not([disabled]):not([readonly])');
-    if(!ta){
-      var ces=document.querySelectorAll('[contenteditable="true"]');
-      for(var i=ces.length-1;i>=0;i--){
-        var r=ces[i].getBoundingClientRect();
-        if(r.width>60&&r.height>16){ta=ces[i];break;}
-      }
+    function isVisibleBox(el){
+      if(!el||!el.getBoundingClientRect)return false;
+      var st=window.getComputedStyle?getComputedStyle(el):null;
+      if(st&&(st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<=0.01))return false;
+      var r=el.getBoundingClientRect();
+      return r.width>60&&r.height>16&&r.bottom>0&&r.right>0;
     }
+    function pickComposer(){
+      var act=document.activeElement;
+      if(act&&((act.tagName==='TEXTAREA'&&!act.disabled&&!act.readOnly)||act.isContentEditable)&&isVisibleBox(act))return act;
+      var cands=[];
+      var tas=document.querySelectorAll('textarea:not([disabled]):not([readonly])');
+      for(var i=0;i<tas.length;i++){if(isVisibleBox(tas[i]))cands.push(tas[i]);}
+      var ces=document.querySelectorAll('[contenteditable="true"]');
+      for(var j=0;j<ces.length;j++){if(isVisibleBox(ces[j]))cands.push(ces[j]);}
+      if(!cands.length)return null;
+      // 旁聊抽屉/底部聊天输入框通常挂载更晚且更靠页面下方，优先选最靠下的可见输入框
+      cands.sort(function(a,b){return b.getBoundingClientRect().bottom-a.getBoundingClientRect().bottom;});
+      return cands[0];
+    }
+    var ta=pickComposer();
     if(!ta)return 'no_input';
     ta.focus();
     if(ta.tagName==='TEXTAREA'||ta.tagName==='INPUT'){
@@ -743,10 +861,12 @@ public static class LocalBrowserAgentProtocol
     if(!{{submitFlag}})return 'inserted';
     setTimeout(function(){
       try{
-        var btns=document.querySelectorAll('button[type="submit"], button[aria-label*="Send" i], button[aria-label*="发送"]');
+        var scope=(ta.closest&&(ta.closest('form')||ta.closest('[role="dialog"]')||ta.parentElement&&ta.parentElement.parentElement))||document;
+        var btns=scope.querySelectorAll('button[type="submit"], button[aria-label*="Send" i], button[aria-label*="发送"]');
+        if(!btns.length)btns=document.querySelectorAll('button[type="submit"], button[aria-label*="Send" i], button[aria-label*="发送"]');
         for(var j=btns.length-1;j>=0;j--){
           var b=btns[j];
-          if(b&&!b.disabled){b.click();return;}
+          if(b&&!b.disabled&&isVisibleBox(b)){b.click();return;}
         }
         ta.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));
       }catch(e){}

@@ -215,18 +215,25 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             if (cmd == "browser.status")
             {
                 // 严禁向 LLM 暴露本机 debug_port，杜绝配合导航发起回环 CDP SSRF
+                var site = "";
+                if (Uri.TryCreate(ActiveTabUrl, UriKind.Absolute, out var curUri))
+                    site = curUri.Host;
                 var statusObj = new
                 {
                     connected = IsConnected,
+                    available = IsConnected && !pausedByUser && IsTabAuthorized(ActiveTabId),
                     browser = BrowserLabel,
                     session_id = ActiveTabId,
                     tab_id = ActiveTabId,
+                    site,
                     url = ActiveTabUrl,
                     title = ActiveTabTitle,
+                    control = pausedByUser ? "user" : "agent",
                     control_owner = pausedByUser ? "user" : "agent",
                     paused = pausedByUser,
                     authorized = IsTabAuthorized(ActiveTabId),
                     authorized_tab_count = GetAuthorizedTabIds().Count,
+                    shared_tab_ids = GetAuthorizedTabIds(),
                 };
                 var json = JsonSerializer.Serialize(statusObj);
                 var okRes = new BrowserActionResult(true, cmd, pausedByUser ? "用户接管中" : "AI 已就绪", json);
@@ -275,6 +282,24 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 return okRes;
             }
 
+            // 若调用方传入了 session_id（且不同于当前活跃标签），仅允许切换到另一个已由用户显式授权的共享标签
+            var requestedSessionId = GetStr(args, "session_id").Trim();
+            if (!string.IsNullOrEmpty(requestedSessionId)
+                && !string.Equals(requestedSessionId, ActiveTabId, StringComparison.Ordinal))
+            {
+                if (!IsTabAuthorized(requestedSessionId))
+                    throw new UnauthorizedAccessException("指定的 session_id 未获得用户共享授权，已阻止访问");
+                if (DebugPort <= 0)
+                    throw new InvalidOperationException("尚未连接本地浏览器");
+                var allTabs = await LocalBrowserCatalog.ListPageTabsAsync(DebugPort, ct).ConfigureAwait(false);
+                var matchedTab = allTabs.FirstOrDefault(t => string.Equals(t.Id, requestedSessionId, StringComparison.Ordinal))
+                    ?? throw new InvalidOperationException("指定的共享标签页不存在或已关闭");
+                if (await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(matchedTab.Url, ct).ConfigureAwait(false) == null)
+                    throw new UnauthorizedAccessException("目标共享标签页位于受限或内网地址，已阻止访问");
+                await LocalBrowserCatalog.ActivateTabAsync(DebugPort, matchedTab.Id, ct).ConfigureAwait(false);
+                await AttachToTabAsync(DebugPort, matchedTab, BrowserLabel, autoAuthorize: false, ct).ConfigureAwait(false);
+            }
+
             // 强制连接态 + 至少一个已授权标签页校验：在零标签页授权时绝不允许 browser.open 绕过授权强开新标签
             if (!IsConnected)
                 throw new InvalidOperationException("尚未连接本地浏览器标签页");
@@ -316,14 +341,21 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 return okRes;
             }
 
-            if (cmd == "browser.screenshot")
+            if (cmd is "browser.screenshot" or "browser.capture")
             {
                 await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
-                var shot = await SendCdpAsync("Page.captureScreenshot", new { format = "png", fromSurface = true }, ct).ConfigureAwait(false);
+                var fmtRaw = GetStr(args, "image_format").Trim().ToLowerInvariant();
+                var useJpeg = cmd == "browser.capture" && fmtRaw != "png";
+                var cdpFormat = useJpeg ? "jpeg" : "png";
+                var mime = useJpeg ? "image/jpeg" : "image/png";
+                object shotParams = useJpeg
+                    ? new { format = "jpeg", quality = 82, fromSurface = true }
+                    : new { format = "png", fromSurface = true };
+                var shot = await SendCdpAsync("Page.captureScreenshot", shotParams, ct).ConfigureAwait(false);
                 var b64 = shot.TryGetProperty("data", out var dEl) && dEl.ValueKind == JsonValueKind.String ? (dEl.GetString() ?? "") : "";
-                var png = string.IsNullOrEmpty(b64) ? Array.Empty<byte>() : Convert.FromBase64String(b64);
+                var bytes = string.IsNullOrEmpty(b64) ? Array.Empty<byte>() : Convert.FromBase64String(b64);
                 var info = await ReadPageInfoAsync(ct).ConfigureAwait(false);
-                var okRes = new BrowserActionResult(true, cmd, $"已截取页面 PNG ({png.Length / 1024} KB)", info, ScreenshotPng: png);
+                var okRes = new BrowserActionResult(true, cmd, $"已截取页面 {cdpFormat.ToUpperInvariant()} ({bytes.Length / 1024} KB)", info, ScreenshotPng: bytes, ScreenshotMimeType: mime);
                 LogActivity(cmd, ActiveTabUrl, true, okRes.Summary);
                 return okRes;
             }
@@ -646,13 +678,13 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         ActiveTabUrl = href;
     }
 
-    /// <summary>抓取当前页面的脱敏文本 + @e1..@e120 交互元素表（密码字段一律替换为 [REDACTED_PASSWORD]）。</summary>
+    /// <summary>抓取当前页面的脱敏文本 + @e1..@e120 交互元素表（密码字段一律替换为 [REDACTED_PASSWORD]），并补齐官方 session_id / tab_id。</summary>
     public async Task<string> ObservePageAsync(CancellationToken ct = default)
     {
         await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
         var json = await EvaluateJsonAsync(ObserveDomScript, ct).ConfigureAwait(false);
         UpdateActiveMetaFromJson(json);
-        return json;
+        return AttachSessionMetaToJson(json);
     }
 
     public async Task<string> ReadPageInfoAsync(CancellationToken ct = default)
@@ -660,6 +692,23 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
         var json = await EvaluateJsonAsync(PageInfoScript, ct).ConfigureAwait(false);
         UpdateActiveMetaFromJson(json);
+        return AttachSessionMetaToJson(json);
+    }
+
+    private string AttachSessionMetaToJson(string json)
+    {
+        var tabId = ActiveTabId;
+        if (string.IsNullOrWhiteSpace(tabId) || string.IsNullOrWhiteSpace(json)) return json;
+        try
+        {
+            if (JsonNode.Parse(json) is JsonObject obj)
+            {
+                obj["session_id"] = tabId;
+                obj["tab_id"] = tabId;
+                return obj.ToJsonString();
+            }
+        }
+        catch { }
         return json;
     }
 

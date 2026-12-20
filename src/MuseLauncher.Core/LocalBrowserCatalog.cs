@@ -1835,6 +1835,38 @@ public static class LocalBrowserCatalog
         return false;
     }
 
+    public static bool TryGetManagedBrowserPid(int port, out int pid)
+    {
+        if (LaunchedBrowsers.TryGetValue(port, out var entry) && !SafeHasExited(entry.Process))
+        {
+            try
+            {
+                pid = entry.Process.Id;
+                return pid > 0;
+            }
+            catch { }
+        }
+        try
+        {
+            var cfg = LocalBrowserConfigStore.Load();
+            if (cfg.PortOwnerLeases.TryGetValue(port.ToString(CultureInfo.InvariantCulture), out var lease) && lease.ProcessId > 0)
+            {
+                using var p = Process.GetProcessById(lease.ProcessId);
+                if (!SafeHasExited(p))
+                {
+                    if (lease.ProcessStartTimeUtcTicks <= 0 || p.StartTime.ToUniversalTime().Ticks == lease.ProcessStartTimeUtcTicks)
+                    {
+                        pid = p.Id;
+                        return pid > 0;
+                    }
+                }
+            }
+        }
+        catch { }
+        pid = 0;
+        return false;
+    }
+
     /// <summary>代理订阅更新后，自动关闭代理配置已发生漂移或已删除账号对应的托管本地浏览器，返回受影响账号列表。</summary>
     public static List<long> CloseLaunchedBrowsersWithStaleProxy(Func<long, (string RawProxy, bool ForceProxy)?> accountLookup)
     {

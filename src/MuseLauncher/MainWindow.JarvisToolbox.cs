@@ -45,10 +45,13 @@ public partial class MainWindow
         var policy = new LocalFilesPolicy(
             () => localFilesConfig,
             extraProtectedDirs: new[] { appDir });
+        InitBrowserCompanion();
         museFilesNodePool = new MuseFilesNodePool(() => localFilesConfig, new LocalFilesCommandEngine(policy))
         {
             ApprovalHandler = HandleLocalFileApprovalAsync,
+            BrowserBridge = browserCompanion,
         };
+        AttachFilesNodePoolStateToCompanion();
     }
 
     private void StopLocalFilesNodeOnClose()
@@ -832,9 +835,9 @@ public partial class MainWindow
         return await win.EnqueueApprovalAsync(req, ct).ConfigureAwait(false);
     }
 
-    private void OnRailLocalBrowserClick(object sender, RoutedEventArgs e) => OpenLocalBrowserCompanion();
+    private void OnRailLocalBrowserClick(object sender, RoutedEventArgs e) => ToggleBrowserCompanionBar();
 
-    private void OpenLocalBrowserCompanion()
+    private void OpenLocalBrowserCompanionWindow()
     {
         if (closing) return;
         if (localBrowserWindow != null)
@@ -855,13 +858,15 @@ public partial class MainWindow
 
         var bridge = new LocalBrowserWindow.HostBridge
         {
+            Companion = browserCompanion,
             GetCurrentAccount = () => store.FindById(store.GetCurrentId()),
             FindAccountById = id => store.FindById(id),
-            GetActiveWebHost = () =>
-            {
-                var cur = store.GetCurrentId();
-                return cur > 0 && sessions.Snapshot().TryGetValue(cur, out var h) && !h.IsDisposed ? h : null;
-            },
+            GetActiveWebHost = GetActiveMuseWebHost,
+            GetAcceptedNativeBrowserToolCount = id => museFilesNodePool?.GetAcceptedBrowserCommandCount(id) ?? 0,
+            SyncObserverToActiveHostAsync = SyncBrowserObserverToActiveHostAsync,
+            ResetFallbackStepCounter = ResetFallbackStepCounter,
+            EmergencyTakeover = TriggerBrowserEmergencyTakeover,
+            ShowCompanionBar = () => ToggleBrowserCompanionBar(forceVisible: true),
             Toast = Toast,
         };
         var win = new LocalBrowserWindow(bridge, palette) { Owner = this };
@@ -877,7 +882,7 @@ public partial class MainWindow
 
     private void OnHostLocalBrowserEvent(AccountWebHost host, string rawJson)
     {
-        if (closing || localBrowserWindow == null || string.IsNullOrWhiteSpace(rawJson)) return;
+        if (closing || string.IsNullOrWhiteSpace(rawJson)) return;
         try
         {
             using var doc = JsonDocument.Parse(rawJson);
@@ -886,7 +891,7 @@ public partial class MainWindow
                 ? (fnEl.GetString() ?? "") : "";
             if (fn == "actionProposal" && root.TryGetProperty("json", out var jEl) && jEl.ValueKind == JsonValueKind.String)
             {
-                localBrowserWindow.HandleMuseActionProposal(host.AccountId, jEl.GetString() ?? "");
+                HandleFallbackMuseActionProposal(host.AccountId, jEl.GetString() ?? "");
             }
         }
         catch { }

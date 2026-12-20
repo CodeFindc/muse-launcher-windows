@@ -5,6 +5,88 @@
         WindowStartupLocation="CenterScreen" Background="#0D0E11"
         PreviewKeyDown="OnPreviewKeyDown" SizeChanged="OnWindowSizeChanged">
     <Window.Resources>
+        <SolidColorBrush x:Key="CompComboPopupBg" Color="#151A22"/>
+        <SolidColorBrush x:Key="CompComboHoverBg" Color="#242C3A"/>
+        <SolidColorBrush x:Key="CompComboText" Color="#E9EBEE"/>
+
+        <Style x:Key="CompComboStyle" TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#E9EBEE"/>
+            <Setter Property="Background" Value="#0F1114"/>
+            <Setter Property="BorderBrush" Value="#23262D"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Foreground" Value="{DynamicResource CompComboText}"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="Padding" Value="9,5"/>
+                        <Setter Property="Cursor" Value="Hand"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ComboBoxItem">
+                                    <Border x:Name="itemBd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsHighlighted" Value="True">
+                                            <Setter TargetName="itemBd" Property="Background" Value="{DynamicResource CompComboHoverBg}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsSelected" Value="True">
+                                            <Setter TargetName="itemBd" Property="Background" Value="{DynamicResource CompComboHoverBg}"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton Focusable="False" Cursor="Hand" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border Background="{Binding Background, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                BorderBrush="{Binding BorderBrush, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                BorderThickness="1" CornerRadius="7">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="22"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="1" Text="▾" Opacity="0.72" FontSize="10.5"
+                                                           Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ComboBox}}"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Grid>
+                                        </Border>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter IsHitTestVisible="False" Margin="8,3,24,3"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <Popup Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   AllowsTransparency="True" Focusable="False" PopupAnimation="Slide">
+                                <Border Background="{DynamicResource CompComboPopupBg}"
+                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                        BorderThickness="1" CornerRadius="8"
+                                        MinWidth="{TemplateBinding ActualWidth}" MaxHeight="260" Margin="0,3,0,0">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <StackPanel IsItemsHost="True"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- 图标按钮（窄条 40px 圆形） -->
         <Style x:Key="IconButton" TargetType="Button">
             <Setter Property="Width" Value="40"/>
@@ -159,7 +241,7 @@
                             <TextBlock x:Name="IconRailLocalFiles" Text="&#xE8B7;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>
                         </Button>
                         <Button x:Name="BtnRailLocalBrowser" Style="{StaticResource IconButton}"
-                                ToolTip="本地浏览器接管（Chrome / Edge 联动，仿 Muse 插件）" Click="OnRailLocalBrowserClick">
+                                ToolTip="本地浏览器伴侣（旁聊切换 · 共享标签 · 贴边并排）" Click="OnRailLocalBrowserClick">
                             <TextBlock x:Name="IconRailLocalBrowser" Text="&#xE774;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#AEB4BD"/>
                         </Button>
                         <Button x:Name="BtnRailToolbox" Style="{StaticResource IconButton}"
@@ -489,9 +571,11 @@
             </Grid>
         </Border>
 
-        <!-- ======= 主区（Column 1）：合并账号超薄条 + 限额浮条 + 外链栏 + 进度条 + WebView2 容器 ======= -->
+        <!-- ======= 主区（Column 1）：合并账号超薄条 + 限额浮条 + 本地浏览器伴侣条 + 审批条 + 外链栏 + 进度条 + WebView2 容器 ======= -->
         <Grid x:Name="MainAreaGrid" Grid.Column="1" Background="#121316">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
@@ -534,8 +618,116 @@
                 </DockPanel>
             </Border>
 
+            <!-- 仿 Muse from Meta 旁聊 + 共享标签常驻伴侣条（位于 WebView2 上方，零 Airspace 遮挡） -->
+            <Border x:Name="BrowserCompanionBar" Grid.Row="2" Visibility="Collapsed"
+                    Background="#141820" BorderBrush="#232936" BorderThickness="0,0,0,1" Padding="10,6">
+                <StackPanel>
+                    <!-- 行 1：主聊天 / 旁聊列表 / 新建旁聊 / 贴边伴侣 + 连接状态 -->
+                    <DockPanel LastChildFill="True">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Border x:Name="CompStatusPill" Background="#1C2332" CornerRadius="10" Padding="8,2.5" Margin="6,0,0,0" VerticalAlignment="Center">
+                                <TextBlock x:Name="TvCompStatus" Text="○ 未连接浏览器" FontSize="11" FontWeight="SemiBold" Foreground="#8A9099"/>
+                            </Border>
+                            <Button x:Name="BtnCompTakeover" Content="⏸ 接管" Template="{StaticResource PillTemplate}"
+                                    Background="#D97706" Foreground="White" FontSize="11" FontWeight="Bold"
+                                    Padding="8,3" Margin="5,0,0,0" Cursor="Hand" Visibility="Collapsed"
+                                    ToolTip="紧急暂停 AI 操作本地浏览器 (Esc)" Click="OnCompTakeoverClick"/>
+                            <Button x:Name="BtnCompManage" Content="⚙ 浏览器" Template="{StaticResource PillTemplate}"
+                                    Background="#222630" Foreground="#E9EBEE" FontSize="11"
+                                    Padding="8,3" Margin="5,0,0,0" Cursor="Hand"
+                                    ToolTip="打开本地浏览器管理、9222 快捷方式、调试台与审计日志" Click="OnCompOpenManagerClick"/>
+                            <Button x:Name="BtnCompHide" Content="✕" Template="{StaticResource PillTemplate}"
+                                    Background="Transparent" Foreground="#8A9099" FontSize="11"
+                                    Padding="6,3" Margin="3,0,0,0" Cursor="Hand"
+                                    ToolTip="收起伴侣条（保持浏览器连接与共享标签在线）" Click="OnCompHideBarClick"/>
+                        </StackPanel>
+                        <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnCompMainChat" Content="主聊天" Template="{StaticResource PillTemplate}"
+                                    Background="#222630" Foreground="#E9EBEE" FontSize="11" FontWeight="SemiBold"
+                                    Padding="8,3" Margin="0,0,4,0" Cursor="Hand"
+                                    ToolTip="切回当前账号的 Muse 主聊天" Click="OnCompMainChatClick"/>
+                            <Button x:Name="BtnCompSideChats" Content="旁聊列表" Template="{StaticResource PillTemplate}"
+                                    Background="#222630" Foreground="#E9EBEE" FontSize="11" FontWeight="SemiBold"
+                                    Padding="8,3" Margin="0,0,4,0" Cursor="Hand"
+                                    ToolTip="展开/收起 Muse 旁聊（Side chats）列表，自由选择任意旁聊" Click="OnCompSideChatsClick"/>
+                            <Button x:Name="BtnCompNewSideChat" Content="+ 新建旁聊" Template="{StaticResource PillTemplate}"
+                                    Background="#26334D" Foreground="#93C5FD" FontSize="11" FontWeight="SemiBold"
+                                    Padding="8,3" Margin="0,0,4,0" Cursor="Hand"
+                                    ToolTip="新建一条独立旁聊专用于浏览器任务，不打扰主聊天" Click="OnCompNewSideChatClick"/>
+                            <Button x:Name="BtnCompDock" Content="◧ 贴边伴侣" Template="{StaticResource PillTemplate}"
+                                    Background="#222630" Foreground="#E9EBEE" FontSize="11" FontWeight="SemiBold"
+                                    Padding="8,3" Margin="0,0,4,0" Cursor="Hand"
+                                    ToolTip="将已连接的 Chrome/Edge 贴左、Muse 变身右侧边栏并排伴侣（再点一次还原）" Click="OnCompToggleDockClick"/>
+                        </WrapPanel>
+                    </DockPanel>
+
+                    <!-- 行 2A：未连接快捷启动/接入条 -->
+                    <WrapPanel x:Name="CompDisconnectedRow" Orientation="Horizontal" Margin="0,6,0,0" VerticalAlignment="Center">
+                        <Button x:Name="BtnCompQuickLaunch" Content="🚀 启动本地浏览器 (9222)" Template="{StaticResource PillTemplate}"
+                                Background="#22A849" Foreground="White" FontSize="11" FontWeight="Bold"
+                                Padding="10,4" Margin="0,0,6,0" Cursor="Hand" Click="OnCompQuickLaunchClick"/>
+                        <Button x:Name="BtnCompQuickAttach" Content="🔗 连接已开 9222" Template="{StaticResource PillTemplate}"
+                                Background="#3D7FFF" Foreground="White" FontSize="11" FontWeight="Bold"
+                                Padding="10,4" Margin="0,0,8,0" Cursor="Hand" Click="OnCompQuickAttachClick"/>
+                        <TextBlock x:Name="TvCompHint" Text="连接后点「共享此标签」，即可在主聊天或任意旁聊让 Muse 直接操作浏览器"
+                                   Foreground="#8A9099" FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    </WrapPanel>
+
+                    <!-- 行 2B：已连接时的「共享标签」控制条 -->
+                    <StackPanel x:Name="CompConnectedRow" Visibility="Collapsed" Margin="0,6,0,0">
+                        <DockPanel LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="BtnCompRefreshTabs" Content="↻" Template="{StaticResource PillTemplate}"
+                                        Background="#222630" Foreground="#E9EBEE" FontSize="11.5"
+                                        Padding="7,3.5" Margin="5,0,0,0" Cursor="Hand"
+                                        ToolTip="刷新外部浏览器标签页列表" Click="OnCompRefreshTabsClick"/>
+                                <Button x:Name="BtnCompShareToggle" Content="🔗 共享此标签" Template="{StaticResource PillTemplate}"
+                                        Background="#3D7FFF" Foreground="White" FontSize="11" FontWeight="Bold"
+                                        Padding="10,3.5" Margin="5,0,0,0" Cursor="Hand"
+                                        ToolTip="让 Muse 在主聊天与旁聊中读取并操作此标签页（再次点击取消共享）" Click="OnCompShareToggleClick"/>
+                                <Button x:Name="BtnCompAttachToChat" Content="📎 发给当前对话" Template="{StaticResource PillTemplate}"
+                                        Background="#222630" Foreground="#E9EBEE" FontSize="11"
+                                        Padding="8,3.5" Margin="5,0,0,0" Cursor="Hand"
+                                        ToolTip="把当前共享标签上下文发送到正在浏览的主聊天或旁聊输入框" Click="OnCompAttachToChatClick"/>
+                                <Button x:Name="BtnCompShotToChat" Content="📷" Template="{StaticResource PillTemplate}"
+                                        Background="#222630" Foreground="#E9EBEE" FontSize="11"
+                                        Padding="7,3.5" Margin="4,0,0,0" Cursor="Hand"
+                                        ToolTip="截取当前共享标签页画面并发送到当前对话" Click="OnCompShotToChatClick"/>
+                            </StackPanel>
+                            <ComboBox x:Name="CompTabCombo" Style="{StaticResource CompComboStyle}" Height="26" VerticalContentAlignment="Center"
+                                      SelectionChanged="OnCompTabSelectionChanged"/>
+                        </DockPanel>
+                        <WrapPanel x:Name="CompSharedChipsPanel" Orientation="Horizontal" Margin="0,5,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- 浏览器动作审批确认横幅（原生 Noise browser.* 或兼容循环请求写/跳转/截图时立刻弹出） -->
+            <Border x:Name="BrowserApprovalBanner" Grid.Row="3" Visibility="Collapsed"
+                    Background="#2B2111" BorderBrush="#D97706" BorderThickness="0,0,0,1" Padding="10,7">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnCompApproveOnce" Content="✓ 批准本次" Template="{StaticResource PillTemplate}"
+                                Background="#22A849" Foreground="White" FontSize="11" FontWeight="Bold"
+                                Padding="9,4" Margin="6,0,0,0" Cursor="Hand" Click="OnCompApproveOnceClick"/>
+                        <Button x:Name="BtnCompApproveTask" Content="✓ 5分钟放行" Template="{StaticResource PillTemplate}"
+                                Background="#2563EB" Foreground="White" FontSize="11" FontWeight="Bold"
+                                Padding="9,4" Margin="5,0,0,0" Cursor="Hand" Click="OnCompApproveTaskClick"/>
+                        <Button x:Name="BtnCompRejectAction" Content="✕ 拒绝" Template="{StaticResource PillTemplate}"
+                                Background="#B91C1C" Foreground="White" FontSize="11" FontWeight="Bold"
+                                Padding="9,4" Margin="5,0,0,0" Cursor="Hand" Click="OnCompRejectActionClick"/>
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="TvCompApprovalTitle" Text="Muse 请求操作本地浏览器" Foreground="#FBBF24"
+                                   FontSize="12" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="TvCompApprovalDetail" Text="" Foreground="#E9EBEE"
+                                   FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
             <!-- 外部网页返回条（仅在当前页跳离 muse.ai 时显示） -->
-            <Border x:Name="ExternalNavBar" Grid.Row="2" Visibility="Collapsed"
+            <Border x:Name="ExternalNavBar" Grid.Row="4" Visibility="Collapsed"
                     Background="#14171E" BorderBrush="#23262D" BorderThickness="0,0,0,1" Padding="12,7">
                 <DockPanel LastChildFill="True">
                     <Button x:Name="BtnReturnMuse" DockPanel.Dock="Left" Content="← 返回 Muse"
@@ -553,11 +745,11 @@
             </Border>
 
             <!-- 顶部轻量加载进度条 -->
-            <ProgressBar x:Name="PageProgressBar" Grid.Row="3" Height="2.5" IsIndeterminate="True"
+            <ProgressBar x:Name="PageProgressBar" Grid.Row="5" Height="2.5" IsIndeterminate="True"
                          Foreground="#3D7FFF" Background="Transparent" BorderThickness="0" Visibility="Collapsed"/>
 
             <!-- WebView2 与遮罩层 -->
-            <Grid Grid.Row="4">
+            <Grid Grid.Row="6">
                 <!-- 账号 WebView 容器：每个账号一个独立 WebView，切换时换显示 -->
                 <Grid x:Name="WebContainer" Background="#121316"/>
 
