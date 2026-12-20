@@ -96,17 +96,7 @@ public partial class MainWindow
 
     private void AttachFilesNodePoolStateToCompanion()
     {
-        if (museFilesNodePool == null) return;
-        museFilesNodePool.BrowserBridge = browserCompanion;
-        museFilesNodePool.AccountStateChanged += (accountId, _, _) =>
-        {
-            if (closing) return;
-            _ = Dispatcher.BeginInvoke(() =>
-            {
-                if (!closing && store.GetCurrentId() == accountId)
-                    RefreshBrowserCompanionBar();
-            });
-        };
+        // 本地浏览器改走独立的官方 Chrome 扩展风格 Noise 节点（browser.endpoint.v1），不再向文件节点注入伪造 browser.* 命令
     }
 
     private void StopBrowserCompanionOnClose()
@@ -124,31 +114,91 @@ public partial class MainWindow
         }
     }
 
+    private MuseNodeEndpointConfig? BuildBrowserEndpointConfigForAccount(long accountId)
+    {
+        if (closing || accountId <= 0) return null;
+        var acct = store.FindById(accountId);
+        if (acct == null) return null;
+        var rawProxy = (acct.Proxy ?? "").Trim();
+        if (acct.ForceProxy && string.IsNullOrWhiteSpace(rawProxy))
+            return null;
+        var creds = jarvisStore.Load(accountId);
+        if (!creds.HasNativeNoise) return null;
+
+        var lang = FingerprintProfile.ResolveEffectiveAcceptLanguage(acct.FpLanguage, Strings.CurrentPreference);
+        var ua = fingerprintIsolationEnabled
+            ? FingerprintProfile.Resolve(acct.Id, acct.FpSeed, null, acct.FpTimezone, acct.FpLanguage, true).UserAgent
+            : JarvisFsClient.DefaultUserAgent;
+        var extClientId = LocalBrowserConfigStore.GetOrCreateExtensionClientId(acct.Id);
+        var vmId = !string.IsNullOrWhiteSpace(creds.VmId)
+            ? creds.VmId
+            : (creds.VmHost.Contains('.') ? creds.VmHost[..creds.VmHost.IndexOf('.')] : "");
+        if (string.IsNullOrWhiteSpace(vmId)) return null;
+
+        return new MuseNodeEndpointConfig(
+            acct.Id,
+            acct.Name,
+            extClientId,
+            creds.HasValidBaseUrl ? creds.BaseUrl : "https://hatch.metaaivm.com/",
+            vmId,
+            creds.EffectiveNoiseJwt,
+            creds.NotaryToken,
+            ua,
+            rawProxy,
+            lang,
+            browserCompanion.BrowserVersion);
+    }
+
+    internal void TrySyncBrowserEndpointIfConnected(long accountId)
+    {
+        if (closing || browserCompanion == null || accountId <= 0) return;
+        if (!browserCompanion.HasAnyConnectedEndpoint || browserCompanion.ConnectedAccountId != accountId) return;
+        if (browserCompanion.IsBrowserEndpointReadyForAccount(accountId)) return;
+        _ = Task.Run(() => SyncBrowserCapabilitiesToNodeAsync(accountId));
+    }
+
     private async Task SyncBrowserCapabilitiesToNodeAsync(long accountId)
     {
-        if (closing || accountId <= 0 || museFilesNodePool == null) return;
+        if (closing || accountId <= 0 || browserCompanion == null) return;
         try
         {
-            var st = museFilesNodePool.GetState(accountId);
-            if (st is MuseNodeConnectionState.Registered or MuseNodeConnectionState.Connecting or MuseNodeConnectionState.Reconnecting)
+            if (!browserCompanion.HasAnyConnectedEndpoint || browserCompanion.ConnectedAccountId != accountId)
             {
-                await museFilesNodePool.ReregisterAccountCapabilitiesAsync(accountId, lifetime.Token).ConfigureAwait(false);
+                if (browserCompanion.EndpointNode.ActiveAccountId == accountId)
+                    await browserCompanion.EndpointNode.StopAsync(resetEngine: true).ConfigureAwait(false);
                 return;
             }
-            // 若该账号刚共享了标签页且本地节点尚未启动（但 VM 凭据已捕获且未触发强制代理阻断），自动拉起 Noise 节点使原生 browser.* 立即生效
-            if (browserCompanion.CanAccountInvoke(accountId))
+
+            var ep = BuildBrowserEndpointConfigForAccount(accountId);
+            if (ep == null)
             {
-                var acct = store.FindById(accountId);
-                if (acct == null || (acct.ForceProxy && string.IsNullOrWhiteSpace((acct.Proxy ?? "").Trim())))
-                    return;
-                var creds = jarvisStore.Load(accountId);
-                if (!creds.HasNativeNoise) return;
-                await Dispatcher.InvokeAsync(async () =>
-                {
-                    if (!closing && browserCompanion.CanAccountInvoke(accountId) && !museFilesNodePool.IsAccountActive(accountId))
-                        await ConnectLocalFilesNodeForAccountAsync(accountId, isManual: false);
-                }).Task.Unwrap().ConfigureAwait(false);
+                if (browserCompanion.EndpointNode.ActiveAccountId == accountId)
+                    await browserCompanion.EndpointNode.StopAsync(resetEngine: false).ConfigureAwait(false);
+                return;
             }
+
+            var node = browserCompanion.EndpointNode;
+            var st = node.State;
+            if (st is MuseNodeConnectionState.Registered or MuseNodeConnectionState.Connecting
+                && node.MatchesEndpoint(ep))
+            {
+                return;
+            }
+
+            var myEpoch = browserCompanion.SessionEpoch;
+            await node.StartAsync(
+                ep,
+                endpointRefresher: _ =>
+                {
+                    if (closing || !browserCompanion.HasAnyConnectedEndpoint || browserCompanion.ConnectedAccountId != accountId)
+                        return Task.FromResult<MuseNodeEndpointConfig?>(null);
+                    return Task.FromResult(BuildBrowserEndpointConfigForAccount(accountId));
+                },
+                canStart: () => !closing
+                    && !browserCompanion.IsDisposed
+                    && browserCompanion.SessionEpoch == myEpoch
+                    && browserCompanion.HasAnyConnectedEndpoint
+                    && browserCompanion.ConnectedAccountId == accountId).ConfigureAwait(false);
         }
         catch { }
     }
@@ -281,7 +331,7 @@ public partial class MainWindow
             if (ep == null || closing || compQuickBusy || browserCompanion.HasAnyConnectedEndpoint) return;
             if (store.GetCurrentId() != acct.Id) return;
             if (!LocalBrowserCatalog.CanAttachAccountToPort(ep.Port, acct.Id, acct.Proxy, acct.ForceProxy, out _)) return;
-            await browserCompanion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token, onlyIfDisconnected: true);
+            await browserCompanion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token, onlyIfDisconnected: true, accountName: acct.Name);
         }
         catch { }
     }
@@ -315,21 +365,29 @@ public partial class MainWindow
         {
             BtnCompTakeover.Content = "⏸ 接管";
             BtnCompTakeover.Background = new SolidColorBrush(Color.FromRgb(0xD9, 0x77, 0x06));
-            var nativeBrowserTools = curAcct != null ? museFilesNodePool.GetAcceptedBrowserCommandCount(curAcct.Id) : 0;
-            if (sharedTabs.Count == 0)
+            var endpointReady = curAcct != null && browserCompanion.IsBrowserEndpointReadyForAccount(curAcct.Id);
+            var endpointState = browserCompanion.BrowserEndpointState;
+            var grantTag = browserCompanion.IsTaskGrantActive ? " · 5m放行" : "";
+            if (endpointReady)
             {
-                TvCompStatus.Text = $"● :{browserCompanion.CurrentPort} · 请点「共享此标签」";
+                TvCompStatus.Text = sharedTabs.Count > 0
+                    ? $"● Muse 浏览器在线 (:{browserCompanion.CurrentPort} · {sharedTabs.Count}共享标签{grantTag})"
+                    : $"● Muse 浏览器在线 (:{browserCompanion.CurrentPort} · 请共享标签或直接让 Muse 打开{grantTag})";
+                TvCompStatus.Foreground = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
+            }
+            else if (endpointState is MuseNodeConnectionState.Connecting or MuseNodeConnectionState.Reconnecting)
+            {
+                TvCompStatus.Text = $"◌ 正在向 Muse 注册浏览器 (:{browserCompanion.CurrentPort})…";
                 TvCompStatus.Foreground = new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24));
             }
-            else if (nativeBrowserTools > 0)
+            else if (sharedTabs.Count == 0)
             {
-                var grantTag = browserCompanion.IsTaskGrantActive ? " · 5m放行" : "";
-                TvCompStatus.Text = $"● 原生控制就绪 ({nativeBrowserTools}工具 · {sharedTabs.Count}共享标签{grantTag})";
-                TvCompStatus.Foreground = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
+                TvCompStatus.Text = $"● :{browserCompanion.CurrentPort} · 等待 Muse 凭据 / 请共享标签";
+                TvCompStatus.Foreground = new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24));
             }
             else
             {
-                TvCompStatus.Text = $"● :{browserCompanion.CurrentPort} · 已共享 {sharedTabs.Count} 标签";
+                TvCompStatus.Text = $"● :{browserCompanion.CurrentPort} · 已共享 {sharedTabs.Count} 标签（等待 Muse 节点）";
                 TvCompStatus.Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0xA5, 0xFA));
             }
         }
@@ -621,8 +679,8 @@ public partial class MainWindow
             }
             if (store.GetCurrentId() != acct.Id) return;
 
-            await browserCompanion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: true, lifetime.Token);
-            Toast($"已启动 {chosen.Label} (:{ep.Port}) 并自动共享首个标签，可点「◧ 贴边伴侣」并排操作");
+            await browserCompanion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: true, lifetime.Token, accountName: acct.Name);
+            Toast($"已启动 {chosen.Label} (:{ep.Port}) 并自动注册 Muse 浏览器端点，可点「◧ 贴边伴侣」并排操作");
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -680,8 +738,8 @@ public partial class MainWindow
                 Toast($"未在端口 {port} 检测到可接入的外部浏览器，请点「🚀 启动本地浏览器 ({port})」");
                 return;
             }
-            await browserCompanion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token);
-            Toast($"已连接 {ep.BrowserVersion} (:{ep.Port})，请选择标签后点「🔗 共享此标签」");
+            await browserCompanion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token, accountName: acct.Name);
+            Toast($"已连接 {ep.BrowserVersion} (:{ep.Port})，已自动注册 Muse 浏览器端点，请选择标签后点「🔗 共享此标签」");
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -733,10 +791,10 @@ public partial class MainWindow
             else
             {
                 await browserCompanion.ShareTabAsync(acct.Id, item.Tab, activateInBrowser: true, lifetime.Token);
-                var nativeCount = museFilesNodePool.GetAcceptedBrowserCommandCount(acct.Id);
-                Toast(nativeCount > 0
-                    ? $"已共享标签页！原生 {nativeCount} 项 browser.* 工具已同步，可在主聊天或任意旁聊直接让 Muse 操作"
-                    : "已共享标签页并同步至 Muse 节点，可在主聊天或旁聊直接对话（也可点「📎 发给当前对话」）");
+                var endpointReady = browserCompanion.IsBrowserEndpointReadyForAccount(acct.Id);
+                Toast(endpointReady
+                    ? "已共享标签页！Muse 浏览器端点已在线，可在主聊天或任意旁聊直接让 Muse 查看与操作"
+                    : "已共享标签页，正在同步 Muse 浏览器节点（也可点「📎 发给当前对话」）");
             }
         }
         catch (OperationCanceledException) { }
@@ -780,7 +838,7 @@ public partial class MainWindow
                 return;
             }
 
-            var nativeReady = museFilesNodePool.GetAcceptedBrowserCommandCount(acct.Id) > 0;
+            var nativeReady = browserCompanion.IsBrowserEndpointReadyForAccount(acct.Id);
             var obsJson = nativeReady ? "{}" : await browserCompanion.Cdp.ObservePageAsync(lifetime.Token);
             if (closing || store.GetCurrentId() != acct.Id || !ReferenceEquals(GetActiveMuseWebHost(), host)) return;
 
@@ -803,7 +861,7 @@ public partial class MainWindow
             var res = await host.SendMuseChatMessageAsync(msg, autoSubmit: false);
             Toast(res is "inserted" or "sent"
                 ? (nativeReady
-                    ? "已将共享标签信息填入当前对话输入框（原生 browser.* 工具已就绪），输入需求发送即可"
+                    ? "已填入共享标签信息（Muse 浏览器端点 browser.endpoint.v1 已在线），输入需求发送即可"
                     : "已将共享标签与兼容操控协议填入当前输入框，补充需求发送即可自动操作")
                 : ("填入输入框失败：" + res));
         }

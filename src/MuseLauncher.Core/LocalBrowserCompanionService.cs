@@ -10,7 +10,7 @@ namespace MuseLauncher.Core;
 /// - 关闭高级管理窗口（LocalBrowserWindow）时绝不断开已连接的浏览器与共享标签；
 /// - 同时驱动主窗口顶部的「旁聊 + 共享标签」伴侣条与高级管理窗口，实现双视图实时同步。
 /// </summary>
-public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IAsyncDisposable, IDisposable
+public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IBrowserEndpointHost, IAsyncDisposable, IDisposable
 {
     private static readonly TimeSpan BrowserTaskGrantDuration = TimeSpan.FromMinutes(5);
 
@@ -20,6 +20,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
 
     private long sessionEpoch;
     private long connectedAccountId = -1;
+    private string connectedAccountName = "";
     private int currentPort;
     private string connectedBrowserVersion = "";
     private BrowserApprovalMode approvalMode = BrowserApprovalMode.ConfirmWrites;
@@ -29,16 +30,30 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
     private int disposed;
 
     public LocalBrowserCdpSession Cdp { get; } = new();
+    public BrowserEndpointV1Engine EndpointEngine { get; }
+    public BrowserEndpointNodeClient EndpointNode { get; }
 
     public bool IsDisposed => Volatile.Read(ref disposed) != 0;
     public long SessionEpoch => Volatile.Read(ref sessionEpoch);
     public long ConnectedAccountId { get { lock (stateLock) return connectedAccountId; } }
+    public string ConnectedAccountName { get { lock (stateLock) return connectedAccountName; } }
+    string IBrowserEndpointHost.AccountName => ConnectedAccountName;
     public int CurrentPort { get { lock (stateLock) return currentPort; } }
     public string BrowserVersion { get { lock (stateLock) return connectedBrowserVersion; } }
     public string LastStatusMessage { get { lock (stateLock) return lastStatusMessage; } }
     public bool IsConnected => !IsDisposed && CurrentPort > 0 && ConnectedAccountId > 0 && Cdp.IsConnected;
     public bool HasAnyConnectedEndpoint => !IsDisposed && CurrentPort > 0 && ConnectedAccountId > 0;
     public bool IsPausedByUser => Cdp.IsPausedByUser;
+    public MuseNodeConnectionState BrowserEndpointState => EndpointNode.State;
+    public string BrowserEndpointStatus => EndpointNode.StatusMessage;
+
+    public bool IsBrowserEndpointReadyForAccount(long accountId)
+        => !IsDisposed
+           && accountId > 0
+           && ConnectedAccountId == accountId
+           && CurrentPort > 0
+           && EndpointNode.IsBrowserEndpointReady
+           && EndpointNode.ActiveAccountId == accountId;
 
     public BrowserApprovalMode ApprovalMode
     {
@@ -75,6 +90,9 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
 
     public LocalBrowserCompanionService()
     {
+        EndpointEngine = new BrowserEndpointV1Engine(this);
+        EndpointNode = new BrowserEndpointNodeClient(EndpointEngine);
+        EndpointNode.StateChanged += (_, _) => NotifyStateChanged();
         Cdp.ActivityLogged += entry => ActivityLogged?.Invoke(entry);
     }
 
@@ -166,7 +184,8 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
         bool autoAttachFirstTab,
         bool autoAuthorizeFirstTab,
         CancellationToken ct = default,
-        bool onlyIfDisconnected = false)
+        bool onlyIfDisconnected = false,
+        string? accountName = null)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentNullException.ThrowIfNull(ep);
@@ -185,6 +204,14 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
 
             if (CurrentPort != ep.Port || prevAccountId != accountId || Cdp.IsConnected || Cdp.GetAuthorizedTabIds().Count > 0)
             {
+                if (prevAccountId > 0 && prevAccountId != accountId)
+                {
+                    try { await EndpointNode.StopAsync(resetEngine: true).ConfigureAwait(false); } catch { }
+                }
+                else
+                {
+                    EndpointEngine.ResetState();
+                }
                 foreach (var tid in Cdp.GetAuthorizedTabIds())
                     Cdp.RevokeTab(tid);
                 RevokeTaskGrant();
@@ -195,6 +222,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
             {
                 currentPort = ep.Port;
                 connectedAccountId = accountId;
+                connectedAccountName = accountName ?? "";
                 connectedBrowserVersion = string.IsNullOrWhiteSpace(ep.BrowserVersion) ? "Chromium" : ep.BrowserVersion;
                 lastStatusMessage = $"已连接 {connectedBrowserVersion} (:{ep.Port})";
             }
@@ -432,7 +460,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
         }
     }
 
-    /// <summary>切号、账号失效或用户显式断开时，彻底清空当前账号的浏览器绑定与共享标签并同步撤回 VM browser.* 能力。</summary>
+    /// <summary>切号、账号失效或用户显式断开时，彻底清空当前账号的浏览器绑定与共享标签并同步断开 browser.endpoint.v1 节点。</summary>
     public async Task ResetSessionAsync(string reason, bool clearAuditLog = true)
     {
         long prevAccountId;
@@ -441,6 +469,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
         {
             prevAccountId = connectedAccountId;
             connectedAccountId = -1;
+            connectedAccountName = "";
             currentPort = 0;
             connectedBrowserVersion = "";
             agentLoopEnabled = false;
@@ -448,6 +477,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
             lastStatusMessage = string.IsNullOrWhiteSpace(reason) ? "已断开本地浏览器连接" : reason;
         }
         RevokeTaskGrant();
+        try { await EndpointNode.StopAsync(resetEngine: true).ConfigureAwait(false); } catch { }
         foreach (var tid in Cdp.GetAuthorizedTabIds())
             Cdp.RevokeTab(tid);
         if (clearAuditLog)
@@ -459,6 +489,168 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
         if (prevAccountId > 0)
             TriggerSharedCapabilitiesSync(prevAccountId);
     }
+
+    // ------------------- IBrowserEndpointHost 实现（驱动官方 browser.endpoint.v1） ------------------- //
+
+    async Task<IReadOnlyList<CdpTabTarget>> IBrowserEndpointHost.ListLiveTabsAsync(CancellationToken ct)
+    {
+        var port = CurrentPort;
+        if (IsDisposed || port <= 0) return Array.Empty<CdpTabTarget>();
+        var tabs = await LocalBrowserCatalog.ListPageTabsAsync(port, ct).ConfigureAwait(false);
+        if (!IsDisposed && CurrentPort == port)
+        {
+            lock (stateLock)
+            {
+                currentTabs.Clear();
+                currentTabs.AddRange(tabs);
+            }
+            NotifyTabsChanged();
+        }
+        return tabs;
+    }
+
+    IReadOnlyList<string> IBrowserEndpointHost.GetSharedTabIds()
+        => Cdp.GetAuthorizedTabIds();
+
+    string? IBrowserEndpointHost.GetPreferredSharedTabId()
+    {
+        var active = Cdp.ActiveTabId;
+        if (!string.IsNullOrEmpty(active) && Cdp.IsTabAuthorized(active))
+            return active;
+        return Cdp.GetAuthorizedTabIds().FirstOrDefault();
+    }
+
+    async Task<CdpTabTarget?> IBrowserEndpointHost.CreateBlankTabAsync(bool background, CancellationToken ct)
+    {
+        var myEpoch = SessionEpoch;
+        var port = CurrentPort;
+        if (IsDisposed || port <= 0) return null;
+        var created = await LocalBrowserCatalog.CreateTabAsync(port, "about:blank", ct).ConfigureAwait(false);
+        if (created == null || IsDisposed || SessionEpoch != myEpoch || CurrentPort != port)
+            return null;
+        Cdp.AuthorizeTab(created.Id);
+        if (!background)
+        {
+            try { await LocalBrowserCatalog.ActivateTabAsync(port, created.Id, ct).ConfigureAwait(false); } catch { }
+        }
+        _ = Task.Run(async () =>
+        {
+            try { await RefreshTabsAsync(ConnectedAccountId, false, false, myEpoch, CancellationToken.None).ConfigureAwait(false); }
+            catch { }
+        }, CancellationToken.None);
+        return created;
+    }
+
+    async Task<bool> IBrowserEndpointHost.CloseTabAsync(string cdpTabId, CancellationToken ct)
+    {
+        var port = CurrentPort;
+        if (IsDisposed || port <= 0 || string.IsNullOrWhiteSpace(cdpTabId)) return false;
+        if (string.Equals(Cdp.ActiveTabId, cdpTabId, StringComparison.Ordinal))
+            await Cdp.DisconnectWebSocketAsync().ConfigureAwait(false);
+        Cdp.RevokeTab(cdpTabId);
+        var closed = await LocalBrowserCatalog.CloseTabAsync(port, cdpTabId, ct).ConfigureAwait(false);
+        NotifyTabsChanged();
+        return closed;
+    }
+
+    async Task IBrowserEndpointHost.EnsureTabAttachedAsync(string cdpTabId, bool autoAuthorize, CancellationToken ct)
+    {
+        var myEpoch = SessionEpoch;
+        int myPort;
+        string myVer;
+        lock (stateLock)
+        {
+            myPort = currentPort;
+            myVer = connectedBrowserVersion;
+        }
+        if (IsDisposed || myPort <= 0)
+            throw new InvalidOperationException("本地浏览器未连接");
+
+        if (Cdp.IsConnected && string.Equals(Cdp.ActiveTabId, cdpTabId, StringComparison.Ordinal))
+        {
+            if (autoAuthorize) Cdp.AuthorizeTab(cdpTabId);
+            return;
+        }
+
+        var live = await LocalBrowserCatalog.ListPageTabsAsync(myPort, ct).ConfigureAwait(false);
+        var target = live.FirstOrDefault(t => string.Equals(t.Id, cdpTabId, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException("目标标签页不存在或已关闭");
+        if (IsDisposed || SessionEpoch != myEpoch || CurrentPort != myPort)
+            throw new OperationCanceledException("浏览器会话已切换");
+
+        await Cdp.AttachToTabAsync(myPort, target, myVer, autoAuthorize: autoAuthorize, ct).ConfigureAwait(false);
+        if (IsDisposed || SessionEpoch != myEpoch || CurrentPort != myPort)
+        {
+            if (autoAuthorize) Cdp.RevokeTab(target.Id);
+            _ = Cdp.DisconnectWebSocketAsync();
+            throw new OperationCanceledException("浏览器会话已切换");
+        }
+        NotifyTabsChanged();
+    }
+
+    async Task<bool> IBrowserEndpointHost.RequestApprovalIfNeededAsync(
+        string commandName,
+        string description,
+        string argsJson,
+        bool isWriteAction,
+        CancellationToken ct)
+    {
+        var myEpoch = SessionEpoch;
+        var myAcctId = ConnectedAccountId;
+        var myAcctName = ConnectedAccountName;
+        if (IsDisposed || myAcctId <= 0 || Cdp.IsPausedByUser) return false;
+
+        var needApproval = LocalBrowserAgentProtocol.RequiresConfirmation(commandName, ApprovalMode) && !IsTaskGrantActive;
+        if (!needApproval) return true;
+
+        var handler = ApprovalHandler;
+        if (handler == null) return false;
+
+        var req = new BrowserBridgeApprovalRequest(
+            Guid.NewGuid().ToString("N"),
+            myAcctId,
+            myAcctName,
+            commandName,
+            description,
+            argsJson,
+            isWriteAction);
+
+        BrowserBridgeApprovalDecision decision;
+        try { decision = await handler(req, ct).ConfigureAwait(false); }
+        catch { decision = BrowserBridgeApprovalDecision.Deny; }
+
+        if (IsDisposed || SessionEpoch != myEpoch || ConnectedAccountId != myAcctId || Cdp.IsPausedByUser)
+            return false;
+        if (decision == BrowserBridgeApprovalDecision.Deny)
+            return false;
+        if (decision == BrowserBridgeApprovalDecision.AllowForTask)
+            GrantTaskApproval(commandName);
+        return true;
+    }
+
+    Task<string> IBrowserEndpointHost.EvaluateJsonAsync(string expression, CancellationToken ct)
+        => Cdp.EvaluateJsonInternalAsync(expression, ct);
+
+    Task<JsonElement> IBrowserEndpointHost.SendCdpAsync(string method, object? parameters, CancellationToken ct)
+        => Cdp.SendCdpAsync(method, parameters, ct);
+
+    Task IBrowserEndpointHost.DispatchKeyChordAsync(string chord, CancellationToken ct)
+        => Cdp.DispatchKeyChordInternalAsync(chord, ct);
+
+    Task IBrowserEndpointHost.WaitForDocumentReadyAsync(CancellationToken ct, int timeoutMs)
+        => Cdp.WaitForDocumentReadyInternalAsync(ct, timeoutMs);
+
+    Task<string> IBrowserEndpointHost.EnsureCurrentPageUrlSafeAsync(bool allowAboutBlank, CancellationToken ct)
+        => Cdp.EnsureCurrentPageUrlSafeInternalAsync(allowAboutBlank, ct);
+
+    void IBrowserEndpointHost.SetControlPaused(bool paused, string? reason)
+    {
+        if (paused) PauseForUserTakeover(reason);
+        else ResumeAgentControl(reason);
+    }
+
+    void IBrowserEndpointHost.LogActivity(string command, string target, bool ok, string detail)
+        => Cdp.LogExternalActivity(command, target, ok, detail);
 
     // ------------------- IMuseBrowserCommandBridge 实现 ------------------- //
 
@@ -586,6 +778,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         Interlocked.Increment(ref sessionEpoch);
+        try { EndpointNode.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
         try { Cdp.Dispose(); } catch { }
         try { connectGate.Dispose(); } catch { }
     }
@@ -594,6 +787,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IA
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         Interlocked.Increment(ref sessionEpoch);
+        try { await EndpointNode.DisposeAsync().ConfigureAwait(false); } catch { }
         try { await Cdp.DisposeAsync().ConfigureAwait(false); } catch { }
         try { connectGate.Dispose(); } catch { }
     }

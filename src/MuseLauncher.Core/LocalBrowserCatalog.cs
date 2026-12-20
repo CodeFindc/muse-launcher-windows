@@ -58,6 +58,8 @@ public sealed class LocalBrowserConfig
     public List<string> ProtectedProfileRoots { get; set; } = new();
     /// <summary>持久化端口归属租约（跨重启 / 桌面快捷方式仍能识别原归属账号，阻断跨号 CDP 劫持）。</summary>
     public Dictionary<string, BrowserPortLease> PortOwnerLeases { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>按账号持久化的官方 chrome_extension 风格节点 ID（chrome-ext.&lt;guid&gt;），确保跨重启保持同一浏览器端点身份。</summary>
+    public Dictionary<string, string> AccountExtensionClientIds { get; set; } = new(StringComparer.Ordinal);
     /// <summary>启动已有会话目录时自动带上 --restore-last-session 恢复上次标签页。</summary>
     public bool RestoreLastSession { get; set; } = true;
     /// <summary>退出 MuseLauncher 时保留无内置代理桥且非强制代理的外部浏览器运行（默认关闭，需用户显式开启）。</summary>
@@ -106,6 +108,7 @@ public static class LocalBrowserConfigStore
                 cfg.StableProfileRoot ??= "";
                 cfg.ProtectedProfileRoots ??= new();
                 cfg.PortOwnerLeases ??= new(StringComparer.Ordinal);
+                cfg.AccountExtensionClientIds ??= new(StringComparer.Ordinal);
                 if (cfg.DebugPort is <= 0 or > 65535)
                     cfg.DebugPort = LocalBrowserCatalog.DefaultDebugPort;
                 return cfg;
@@ -145,10 +148,34 @@ public static class LocalBrowserConfigStore
                 config.ProtectedProfileRoots,
                 existing.StableProfileRoot,
                 config.StableProfileRoot);
-            // 端口租约唯一权威来源是磁盘（仅经 RecordPortLease / ClearPortLease 变更），绝不用旧 UI 内存快照覆写或复活已删租约
+            // 端口租约与扩展节点 ID 唯一权威来源是磁盘，绝不用旧 UI 内存快照覆写
             config.PortOwnerLeases = new Dictionary<string, BrowserPortLease>(existing.PortOwnerLeases, StringComparer.Ordinal);
+            config.AccountExtensionClientIds = new Dictionary<string, string>(existing.AccountExtensionClientIds, StringComparer.Ordinal);
 
             WriteAtomicUnlocked(path, config);
+        }
+    }
+
+    /// <summary>按账号获取或持久化生成 chrome-ext.&lt;guid&gt; 浏览器端点节点 ID。</summary>
+    public static string GetOrCreateExtensionClientId(long accountId, string? configPath = null)
+    {
+        var path = string.IsNullOrWhiteSpace(configPath) ? ConfigPath : configPath;
+        var key = accountId.ToString(CultureInfo.InvariantCulture);
+        lock (Gate)
+        {
+            var cfg = LoadCoreUnlocked(path, out var transientError);
+            if (cfg == null || transientError)
+                return $"chrome-ext.{Guid.NewGuid():D}";
+            if (cfg.AccountExtensionClientIds.TryGetValue(key, out var existing)
+                && !string.IsNullOrWhiteSpace(existing)
+                && existing.StartsWith("chrome-ext.", StringComparison.Ordinal))
+            {
+                return existing;
+            }
+            var created = $"chrome-ext.{Guid.NewGuid():D}";
+            cfg.AccountExtensionClientIds[key] = created;
+            try { WriteAtomicUnlocked(path, cfg); } catch { }
+            return created;
         }
     }
 

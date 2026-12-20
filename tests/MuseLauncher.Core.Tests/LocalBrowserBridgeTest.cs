@@ -1224,8 +1224,9 @@ public class LocalBrowserBridgeTest
     {
         var nativeMsg = LocalBrowserAgentProtocol.BuildSharedTabShareMessage(
             "GitHub PR", "https://github.com/org/repo", "tab-42", "{}", "Chrome/138", nativeBrowserToolsReady: true, userNote: "帮我总结");
-        Assert.Contains("session_id：tab-42", nativeMsg);
-        Assert.Contains("browser.observe", nativeMsg);
+        Assert.Contains("browser.endpoint.v1", nativeMsg);
+        Assert.Contains("browser.windows", nativeMsg);
+        Assert.Contains("GitHub PR", nativeMsg);
         Assert.DoesNotContain("muse-browser-v1", nativeMsg);
 
         var fallbackMsg = LocalBrowserAgentProtocol.BuildSharedTabShareMessage(

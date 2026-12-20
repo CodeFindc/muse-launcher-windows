@@ -664,10 +664,18 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     /// 每次读取、观测、截图或交互前强验当前文档真实 location.href，
     /// 命中 127.0.0.1 / 内网 / 169.254 / file:// / chrome:// 时立刻导航回 about:blank 并阻断数据外泄。
     /// </summary>
-    private async Task EnsureCurrentPageUrlSafeAsync(CancellationToken ct)
+    private Task EnsureCurrentPageUrlSafeAsync(CancellationToken ct)
+        => EnsureCurrentPageUrlSafeInternalAsync(allowAboutBlank: false, ct);
+
+    internal async Task<string> EnsureCurrentPageUrlSafeInternalAsync(bool allowAboutBlank, CancellationToken ct)
     {
         var rawHref = await EvaluateJsonAsync("location.href || ''", ct).ConfigureAwait(false);
         var href = (rawHref ?? "").Trim();
+        if (allowAboutBlank && string.Equals(href, "about:blank", StringComparison.OrdinalIgnoreCase))
+        {
+            ActiveTabUrl = "about:blank";
+            return "about:blank";
+        }
         if (await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(href, ct).ConfigureAwait(false) == null)
         {
             try { await SendCdpAsync("Page.navigate", new { url = "about:blank" }, ct).ConfigureAwait(false); } catch { }
@@ -676,6 +684,28 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             throw new UnauthorizedAccessException("当前页面已跳转至受限协议或内网/本机地址，已阻止读取与操作");
         }
         ActiveTabUrl = href;
+        return href;
+    }
+
+    internal Task<string> EvaluateJsonInternalAsync(string expression, CancellationToken ct)
+        => EvaluateJsonAsync(expression, ct);
+
+    internal Task DispatchKeyChordInternalAsync(string chord, CancellationToken ct)
+        => DispatchKeyChordAsync(chord, ct);
+
+    internal Task WaitForDocumentReadyInternalAsync(CancellationToken ct, int timeoutMs = 6000)
+        => WaitForDocumentReadyAsync(ct, timeoutMs);
+
+    internal Task<(double X, double Y)> LocateElementCenterInternalAsync(string refId, CancellationToken ct)
+        => LocateElementCenterAsync(refId, ct);
+
+    internal void LogExternalActivity(string command, string target, bool ok, string detail)
+        => LogActivity(command, target, ok, detail);
+
+    internal void UpdateActiveMetaFromEndpoint(string? url, string? title)
+    {
+        if (!string.IsNullOrWhiteSpace(url)) ActiveTabUrl = url.Trim();
+        if (title != null) ActiveTabTitle = LocalBrowserAgentProtocol.SanitizeUntrustedSingleLine(title, 160);
     }
 
     /// <summary>抓取当前页面的脱敏文本 + @e1..@e120 交互元素表（密码字段一律替换为 [REDACTED_PASSWORD]），并补齐官方 session_id / tab_id。</summary>
@@ -1002,8 +1032,9 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         return string.IsNullOrEmpty(r) ? "" : ValidateRefFormat(r);
     }
 
-    private static string ValidateRefFormat(string r)
+    internal static string ValidateRefFormat(string r)
     {
+        r = (r ?? "").Trim();
         if (!r.StartsWith('@')) r = "@" + r;
         if (r.Length < 3 || r.Length > 8 || r[1] != 'e' || !r[2..].All(char.IsAsciiDigit))
             throw new ArgumentException("无效的元素引用格式（应为 @e1..@e999）：" + r);
@@ -1215,6 +1246,9 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 (function(){
   var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
   if(!el)return JSON.stringify({error:'Element not found: '+{{jr}} });
+  var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
+  var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
+  var isSens=(el.type||'').toLowerCase()==='password'||ac.indexOf('password')>=0||ac.indexOf('cc-')>=0||(/passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT');
   try{el.scrollIntoView({block:'center',behavior:'instant'});}catch(e){}
   el.focus();
   var val={{jt}};
@@ -1225,13 +1259,13 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     if(desc&&desc.set)desc.set.call(el,next);else el.value=next;
     el.dispatchEvent(new Event('input',{bubbles:true}));
     el.dispatchEvent(new Event('change',{bubbles:true}));
-    return JSON.stringify({ok:true,ref:{{jr}},len:next.length});
+    return JSON.stringify({ok:true,ref:{{jr}},len:next.length,sensitive:isSens});
   }
   if(el.isContentEditable){
     var nextCe={{ja}}?((el.textContent||'')+val):val;
     el.textContent=nextCe;
     el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));
-    return JSON.stringify({ok:true,ref:{{jr}},len:nextCe.length});
+    return JSON.stringify({ok:true,ref:{{jr}},len:nextCe.length,sensitive:false});
   }
   return JSON.stringify({error:'Element is not editable: '+{{jr}} });
 })();
@@ -1306,6 +1340,134 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     else if(d==='left')window.scrollBy(-px,0);
     else if(d==='right')window.scrollBy(px,0);
     else window.scrollBy(0,px);
+  }
+  return JSON.stringify({ok:true,x:Math.round(window.scrollX),y:Math.round(window.scrollY)});
+})();
+""";
+    }
+
+    internal static string BuildDetailedPageInfoJs() => """
+(function(){
+  var docEl=document.documentElement;
+  var w=window.innerWidth||0;
+  var h=window.innerHeight||0;
+  var sh=(docEl&&docEl.scrollHeight)||0;
+  var dpr=window.devicePixelRatio||1;
+  return JSON.stringify({
+    url: location.href||'',
+    title: String(document.title||'').replace(/[\r\n\x00-\x1F]+/g,' ').trim().slice(0,200),
+    contentType: document.contentType||'text/html',
+    readyState: document.readyState||'complete',
+    width: w,
+    height: h,
+    deviceScaleFactor: dpr,
+    scrollX: Math.round(window.scrollX||0),
+    scrollY: Math.round(window.scrollY||(docEl&&docEl.scrollTop)||0),
+    scrollMaxY: Math.max(0, Math.round(sh-h))
+  });
+})();
+""";
+
+    internal static string BuildReadPageJs(string readKind)
+    {
+        var jk = JsonSerializer.Serialize(readKind);
+        return $$"""
+(function(){
+  function isSens(el){
+    if(!el||el.nodeType!==1)return false;
+    var t=(el.type||'').toLowerCase();
+    if(t==='password')return true;
+    var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
+    if(ac.indexOf('password')>=0||ac.indexOf('cc-')>=0)return true;
+    var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
+    return /passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT';
+  }
+  var kind={{jk}};
+  if(kind==='html'){
+    var clone=document.documentElement?document.documentElement.cloneNode(true):null;
+    if(!clone)return JSON.stringify({text:''});
+    var drop=clone.querySelectorAll('script,style,noscript');
+    for(var i=0;i<drop.length;i++)drop[i].remove();
+    var inputs=clone.querySelectorAll('input,textarea');
+    for(var j=0;j<inputs.length;j++){
+      if(isSens(inputs[j])){inputs[j].removeAttribute('value');inputs[j].setAttribute('value','[REDACTED_PASSWORD]');}
+    }
+    return JSON.stringify({text:(clone.outerHTML||'').slice(0,32000)});
+  }
+  var chunks=[];var len=0;
+  function walk(n){
+    if(!n||len>=24000)return;
+    if(n.nodeType===3){
+      var s=(n.nodeValue||'').replace(/[ \t\r\n]+/g,' ').trim();
+      if(s){chunks.push(s);len+=s.length+1;}
+      return;
+    }
+    if(n.nodeType!==1)return;
+    var tag=(n.tagName||'').toUpperCase();
+    if(tag==='SCRIPT'||tag==='STYLE'||tag==='NOSCRIPT'||tag==='TEMPLATE'||tag==='SVG'||tag==='IFRAME')return;
+    if(n.hasAttribute('hidden')||n.getAttribute('aria-hidden')==='true'||isSens(n))return;
+    var st=window.getComputedStyle(n);
+    if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.05)return;
+    for(var c=0;c<n.childNodes.length&&len<24000;c++)walk(n.childNodes[c]);
+  }
+  if(document.body)walk(document.body);
+  return JSON.stringify({text:chunks.join('\n').slice(0,24000)});
+})();
+""";
+    }
+
+    internal static string BuildFillAtJs(double x, double y, string text, bool append)
+    {
+        var jt = JsonSerializer.Serialize(text);
+        var ja = append ? "true" : "false";
+        var jx = x.ToString("G", System.Globalization.CultureInfo.InvariantCulture);
+        var jy = y.ToString("G", System.Globalization.CultureInfo.InvariantCulture);
+        return $$"""
+(function(){
+  var el=document.elementFromPoint({{jx}},{{jy}});
+  if(!el)return JSON.stringify({error:'No element at point'});
+  var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
+  var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
+  var isSens=(el.type||'').toLowerCase()==='password'||ac.indexOf('password')>=0||ac.indexOf('cc-')>=0||(/passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT');
+  el.focus();
+  var val={{jt}};
+  if(el.tagName==='INPUT'||el.tagName==='TEXTAREA'){
+    var next={{ja}}?(String(el.value||'')+val):val;
+    var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+    var desc=Object.getOwnPropertyDescriptor(proto,'value');
+    if(desc&&desc.set)desc.set.call(el,next);else el.value=next;
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+    return JSON.stringify({ok:true,sensitive:isSens});
+  }
+  if(el.isContentEditable){
+    var nextCe={{ja}}?((el.textContent||'')+val):val;
+    el.textContent=nextCe;
+    el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));
+    return JSON.stringify({ok:true,sensitive:false});
+  }
+  return JSON.stringify({error:'Element at point is not editable'});
+})();
+""";
+    }
+
+    internal static string BuildScrollAtJs(double x, double y, string direction, int pixels)
+    {
+        var jd = JsonSerializer.Serialize(direction);
+        var jx = x.ToString("G", System.Globalization.CultureInfo.InvariantCulture);
+        var jy = y.ToString("G", System.Globalization.CultureInfo.InvariantCulture);
+        return $$"""
+(function(){
+  var el=document.elementFromPoint({{jx}},{{jy}});
+  var d={{jd}},px={{pixels}};
+  while(el&&el!==document.body&&el!==document.documentElement){
+    if(el.scrollHeight>el.clientHeight+4||el.scrollWidth>el.clientWidth+4)break;
+    el=el.parentElement;
+  }
+  if(el&&el!==document.body&&el!==document.documentElement){
+    if(d==='up')el.scrollTop-=px;else if(d==='left')el.scrollLeft-=px;else if(d==='right')el.scrollLeft+=px;else el.scrollTop+=px;
+  }else{
+    if(d==='up')window.scrollBy(0,-px);else if(d==='left')window.scrollBy(-px,0);else if(d==='right')window.scrollBy(px,0);else window.scrollBy(0,px);
   }
   return JSON.stringify({ok:true,x:Math.round(window.scrollX),y:Math.round(window.scrollY)});
 })();

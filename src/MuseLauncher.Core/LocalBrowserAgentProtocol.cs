@@ -508,12 +508,10 @@ public static class LocalBrowserAgentProtocol
         if (nativeBrowserToolsReady)
         {
             var sb = new StringBuilder(1024);
-            sb.AppendLine($"[已共享本地浏览器标签 · {cleanLabel}]");
+            sb.AppendLine($"[已连接本地浏览器并共享标签 · {cleanLabel}]");
             sb.AppendLine($"标题：{cleanTitle}");
             sb.AppendLine($"网址：{cleanUrl}");
-            if (!string.IsNullOrWhiteSpace(tabId))
-                sb.AppendLine($"session_id：{SanitizeUntrustedSingleLine(tabId, 80)}");
-            sb.AppendLine("你现在可以直接使用已注册的本地浏览器工具（browser.observe / browser.click / browser.fill / browser.navigate / browser.scroll / browser.capture 等）操作此共享标签页。");
+            sb.AppendLine("本地浏览器端点（browser.endpoint.v1）已在线，请直接使用浏览器工具（browser.windows）查看或操作我共享的这个本地浏览器标签页。");
             if (!string.IsNullOrWhiteSpace(userNote))
             {
                 sb.AppendLine();

@@ -696,8 +696,12 @@ public partial class LocalBrowserWindow : Window
         if (bound)
         {
             var modeTag = companion.ApprovalMode == BrowserApprovalMode.AutoAuthorizedTabs ? "全自动" : "需审批";
-            var nativeCnt = curAcct != null ? bridge.GetAcceptedNativeBrowserToolCount(curAcct.Id) : 0;
-            var nativeTag = nativeCnt > 0 ? $" · 原生{nativeCnt}工具" : "";
+            var endpointReady = curAcct != null && bridge.GetAcceptedNativeBrowserToolCount(curAcct.Id) > 0;
+            var nativeTag = endpointReady
+                ? " · Muse 浏览器在线"
+                : (companion.BrowserEndpointState is MuseNodeConnectionState.Connecting or MuseNodeConnectionState.Reconnecting
+                    ? " · 注册中…"
+                    : " · 待捕获凭据");
             TvConnBadge.Text = $"● 已连接 :{companion.CurrentPort} · {modeTag}{nativeTag}";
             TvConnBadge.Foreground = ResolvePositiveStatusBrush();
         }
@@ -724,7 +728,7 @@ public partial class LocalBrowserWindow : Window
         if (!CanCurrentAccountAttachPort(ep.Port, out _)) return;
         EtPort.Text = ep.Port.ToString();
         RefreshProfileDirectoryDisplay();
-        await companion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token);
+        await companion.ConnectEndpointAsync(acct.Id, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token, accountName: acct.Name);
         bridge.ShowCompanionBar();
     }
 
@@ -786,7 +790,7 @@ public partial class LocalBrowserWindow : Window
             }
             EtPort.Text = ep.Port.ToString();
             RefreshProfileDirectoryDisplay();
-            await companion.ConnectEndpointAsync(originAcctId, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token);
+            await companion.ConnectEndpointAsync(originAcctId, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, lifetime.Token, accountName: latestAcct.Name);
             bridge.ShowCompanionBar();
             TvFooter.Text = $"已连接 {ep.BrowserVersion}（端口 {ep.Port}），请勾选要共享给 Muse 的标签页。";
         }
@@ -847,7 +851,7 @@ public partial class LocalBrowserWindow : Window
                 }
                 return;
             }
-            await companion.ConnectEndpointAsync(originAcctId, ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: true, lifetime.Token);
+            await companion.ConnectEndpointAsync(originAcctId, ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: true, lifetime.Token, accountName: latestCurrent.Name);
             bridge.ShowCompanionBar();
             if (closed || bridge.GetCurrentAccount()?.Id != originAcctId) return;
             RefreshProfileDirectoryDisplay();
@@ -1200,7 +1204,7 @@ public partial class LocalBrowserWindow : Window
             var sendStatus = await targetHost.SendMuseChatMessageAsync(prompt, autoSubmit: true);
             TvFooter.Text = sendStatus == "sent"
                 ? (nativeReady
-                    ? "已发送至当前 Muse 对话（原生 Noise browser.* 工具在线，按 Esc 随时接管）！"
+                    ? "已发送至当前 Muse 对话（browser.endpoint.v1 在线，按 Esc 随时接管）！"
                     : "已委派任务给 Muse（兼容模式已启动，按 Esc 随时接管）！")
                 : ("委派任务失败：" + sendStatus);
         }

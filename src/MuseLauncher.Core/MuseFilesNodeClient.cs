@@ -19,7 +19,8 @@ public sealed record MuseNodeInvokeEnvelope(
     string InvokeId,
     string Command,
     JsonObject Args,
-    int? ServerTimeoutMs);
+    int? ServerTimeoutMs,
+    string? RawParamsJson = null);
 
 /// <summary>
 /// 复刻 Muse.Core.Node.EventLineBuffer：从 /chat/subscribe 长连接字节流安全切分 NDJSON（亦兼容 SSE data: 前缀）。
@@ -242,7 +243,7 @@ public static class MuseNodeProtocol
         if (payload["timeout_ms"] is JsonValue tv && tv.TryGetValue<int>(out var tm) && tm > 0)
             timeoutMs = tm;
 
-        return new MuseNodeInvokeEnvelope(invokeId, command, args, timeoutMs);
+        return new MuseNodeInvokeEnvelope(invokeId, command, args, timeoutMs, string.IsNullOrWhiteSpace(paramsJsonStr) ? args.ToJsonString() : paramsJsonStr);
     }
 
     public static bool IsUnpairedEvent(JsonObject evt, string ownClientId)
@@ -736,7 +737,6 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             if (noise == null || ep == null) return false;
             pendingReregister = false;
             var snap = engine.Policy.CaptureSnapshot();
-            var browserCmds = BrowserBridge?.BuildDeviceCommandsForAccount(ep.AccountId);
             var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
                 ep.ClientId,
                 ResolveDisplayName(ep),
@@ -744,8 +744,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                 MuseNodeProtocol.ClientVersion,
                 engine.Policy.HomeDirectory,
                 snap.ScopeMode == LocalFilesScopeMode.AllowlistOnly,
-                snap.DisplayAllowedDirs,
-                browserCmds);
+                snap.DisplayAllowedDirs);
             var advertisedIds = (regPayload["capabilities"]?["device_commands"] as JsonObject)?.Select(kv => kv.Key).ToList()
                 ?? new List<string>();
             var resp = await noise.RequestOnOpenAsync(
@@ -929,7 +928,6 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
             {
                 pendingReregister = false;
                 var regSnap = engine.Policy.CaptureSnapshot();
-                var browserCmds = BrowserBridge?.BuildDeviceCommandsForAccount(ep.AccountId);
                 var regPayload = MuseNodeProtocol.BuildRegisterCapabilitiesPayload(
                     ep.ClientId,
                     ResolveDisplayName(ep),
@@ -937,8 +935,7 @@ public sealed class MuseFilesNodeClient : IAsyncDisposable
                     MuseNodeProtocol.ClientVersion,
                     engine.Policy.HomeDirectory,
                     regSnap.ScopeMode == LocalFilesScopeMode.AllowlistOnly,
-                    regSnap.DisplayAllowedDirs,
-                    browserCmds);
+                    regSnap.DisplayAllowedDirs);
                 advertisedIds = (regPayload["capabilities"]?["device_commands"] as JsonObject)?.Select(kv => kv.Key).ToList()
                     ?? new List<string>();
 

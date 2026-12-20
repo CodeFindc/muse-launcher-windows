@@ -49,7 +49,6 @@ public partial class MainWindow
         museFilesNodePool = new MuseFilesNodePool(() => localFilesConfig, new LocalFilesCommandEngine(policy))
         {
             ApprovalHandler = HandleLocalFileApprovalAsync,
-            BrowserBridge = browserCompanion,
         };
         AttachFilesNodePoolStateToCompanion();
     }
@@ -75,6 +74,7 @@ public partial class MainWindow
         {
             jarvisStore.CaptureFromNativeRequest(acctId, url, hdrCopy);
             TryAutoConnectFilesNodeIfReady(acctId);
+            TrySyncBrowserEndpointIfConnected(acctId);
         });
     }
 
@@ -100,6 +100,7 @@ public partial class MainWindow
                     {
                         jarvisStore.CaptureFromJsHook(accountId, u, a, d);
                         TryAutoConnectFilesNodeIfReady(accountId);
+                        TrySyncBrowserEndpointIfConnected(accountId);
                     });
                     break;
                 }
@@ -744,6 +745,19 @@ public partial class MainWindow
         }
         if (rebuildTasks.Count > 0)
             await Task.WhenAll(rebuildTasks);
+        // 同步检查本地浏览器 browser.endpoint.v1 节点所绑定账号的代理是否发生漂移
+        var boundBrowserAcctId = browserCompanion?.ConnectedAccountId ?? -1;
+        if (boundBrowserAcctId > 0)
+        {
+            var boundAcct = store.FindById(boundBrowserAcctId);
+            var nextP = (boundAcct?.Proxy ?? "").Trim();
+            var blockedF = boundAcct == null || (boundAcct.ForceProxy && string.IsNullOrWhiteSpace(nextP));
+            var node = browserCompanion!.EndpointNode;
+            var nodeActive = node.ActiveAccountId == boundBrowserAcctId
+                && node.State is MuseNodeConnectionState.Registered or MuseNodeConnectionState.Connecting or MuseNodeConnectionState.Reconnecting;
+            if (blockedF || (nodeActive && !string.Equals(node.ActiveProxy, nextP, StringComparison.Ordinal)))
+                OnBrowserCompanionAccountInvalidated(boundBrowserAcctId);
+        }
         localFilesNodeWindow?.SyncActiveAccountHeader();
     }
 
@@ -862,7 +876,7 @@ public partial class MainWindow
             GetCurrentAccount = () => store.FindById(store.GetCurrentId()),
             FindAccountById = id => store.FindById(id),
             GetActiveWebHost = GetActiveMuseWebHost,
-            GetAcceptedNativeBrowserToolCount = id => museFilesNodePool?.GetAcceptedBrowserCommandCount(id) ?? 0,
+            GetAcceptedNativeBrowserToolCount = id => browserCompanion.IsBrowserEndpointReadyForAccount(id) ? 1 : 0,
             SyncObserverToActiveHostAsync = SyncBrowserObserverToActiveHostAsync,
             ResetFallbackStepCounter = ResetFallbackStepCounter,
             EmergencyTakeover = TriggerBrowserEmergencyTakeover,
