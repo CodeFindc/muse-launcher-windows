@@ -681,6 +681,10 @@
                                         Background="#222630" Foreground="#E9EBEE" FontSize="11.5"
                                         Padding="7,3.5" Margin="5,0,0,0" Cursor="Hand"
                                         ToolTip="刷新外部浏览器标签页列表" Click="OnCompRefreshTabsClick"/>
+                                <Button x:Name="BtnCompFocusTab" Content="👁 查看" Template="{StaticResource PillTemplate}"
+                                        Background="#222630" Foreground="#E9EBEE" FontSize="11"
+                                        Padding="8,3.5" Margin="5,0,0,0" Cursor="Hand"
+                                        ToolTip="立即在外部浏览器中切到并前台显示所选标签页" Click="OnCompFocusTabClick"/>
                                 <Button x:Name="BtnCompShareToggle" Content="🔗 共享此标签" Template="{StaticResource PillTemplate}"
                                         Background="#3D7FFF" Foreground="White" FontSize="11" FontWeight="Bold"
                                         Padding="10,3.5" Margin="5,0,0,0" Cursor="Hand"

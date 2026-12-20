@@ -23,6 +23,7 @@ public class BrowserEndpointV1Test
         };
         public List<string> SharedTabIds { get; } = new() { "cdp-shared-1" };
         public List<string> ClosedTabIds { get; } = new();
+        public List<string> ActivatedTabIds { get; } = new();
         public List<string> DispatchedChords { get; } = new();
         public List<string> ApprovalLog { get; } = new();
         public string LastAttachedTabId { get; private set; } = "";
@@ -47,6 +48,12 @@ public class BrowserEndpointV1Test
             ClosedTabIds.Add(cdpTabId);
             LiveTabs.RemoveAll(t => t.Id == cdpTabId);
             return Task.FromResult(true);
+        }
+
+        public Task ActivateTabAsync(string cdpTabId, CancellationToken ct)
+        {
+            ActivatedTabIds.Add(cdpTabId);
+            return Task.CompletedTask;
         }
 
         public Task EnsureTabAttachedAsync(string cdpTabId, bool autoAuthorize, CancellationToken ct)
@@ -1039,6 +1046,689 @@ public class BrowserEndpointV1Test
             });
             Assert.Equal("stopped", blocked["result"]?["report"]?["report"]?["outcome"]?["failure"]?["code"]?.GetValue<string>());
             Assert.Equal("controlUnavailable", blocked["result"]?["report"]?["report"]?["outcome"]?["failure"]?["detail"]?.GetValue<string>());
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task PressCommand_CharacterValueField_DispatchesEmailCharactersAndHandlesPlus()
+    {
+        // 验证 ParseKeyChord 对字面量 '+' 与 'Shift++' 不误切分
+        Assert.Equal((0, "+"), LocalBrowserCdpSession.ParseKeyChord("+"));
+        Assert.Equal((8, "+"), LocalBrowserCdpSession.ParseKeyChord("Shift++"));
+        Assert.Equal((2, "a"), LocalBrowserCdpSession.ParseKeyChord("Control+a"));
+        Assert.Equal((0, "@"), LocalBrowserCdpSession.ParseKeyChord("@"));
+
+        var host = new FakeEndpointHost();
+        var engine = new BrowserEndpointV1Engine(host, runtimeIncarnation: "inst-press");
+        engine.UpdateConnectionGeneration(1);
+        const string nodeId = "chrome-ext.press";
+
+        async Task<JsonObject> CallAsync(string reqId, string method, JsonObject p)
+        {
+            var reply = await engine.ExecuteInvokeAsync(WrapEnvelope(nodeId, "inst-press", 1, reqId, method, p), nodeId, 1, CancellationToken.None);
+            return (JsonObject)JsonNode.Parse(reply.PayloadJson)!;
+        }
+
+        var reg = await CallAsync("r1", "browser.task.register", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-press",
+            ["operation_id"] = "op-1",
+            ["operation_sequence"] = 1,
+            ["browser_task_id"] = "bt-press",
+            ["storage_mode"] = "shared",
+            ["navigation_consent_mode"] = "enforced",
+        });
+        var bid = reg["result"]!["binding_id"]!.GetValue<string>();
+        await CallAsync("r2", "browser.task.create_target", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-press",
+            ["operation_id"] = "op-2",
+            ["operation_sequence"] = 2,
+            ["binding_id"] = bid,
+            ["url"] = "about:blank",
+        });
+        var prep = await CallAsync("r3", "page.prepare", new JsonObject
+        {
+            ["apiVersion"] = 2,
+            ["request"] = new JsonObject
+            {
+                ["operationId"] = "op-prep",
+                ["scope"] = new JsonObject
+                {
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-press", ["bindingId"] = bid },
+                    ["nativePage"] = new JsonObject { ["kind"] = "cdpTarget", ["browserInstanceId"] = "inst-press", ["targetId"] = "tab:1" },
+                    ["generation"] = 1,
+                    ["storageMode"] = "shared",
+                },
+                ["budget"] = new JsonObject { ["remainingMs"] = 10000 },
+            },
+        });
+        var pageRef = prep["result"]!["page"]!.GetValue<string>();
+
+        // core_sdk v2 官方 Key::Character 使用 "value" 字段（之前误读 "text" 导致全部字符按键报错）
+        var pressRes = await CallAsync("r4", "page.perform", new JsonObject
+        {
+            ["apiVersion"] = 2,
+            ["request"] = new JsonObject
+            {
+                ["operationId"] = "op-press",
+                ["page"] = pageRef,
+                ["task"] = new JsonObject { ["browserTaskId"] = "bt-press", ["bindingId"] = bid },
+                ["command"] = new JsonObject
+                {
+                    ["kind"] = "press",
+                    ["target"] = new JsonObject { ["kind"] = "page" },
+                    ["keys"] = new JsonArray
+                    {
+                        new JsonObject { ["key"] = new JsonObject { ["kind"] = "character", ["value"] = "a" }, ["modifiers"] = new JsonArray() },
+                        new JsonObject { ["key"] = new JsonObject { ["kind"] = "character", ["value"] = "+" }, ["modifiers"] = new JsonArray() },
+                        new JsonObject { ["key"] = new JsonObject { ["kind"] = "character", ["value"] = "@" }, ["modifiers"] = new JsonArray() },
+                        new JsonObject { ["key"] = new JsonObject { ["kind"] = "named", ["key"] = "enter" }, ["modifiers"] = new JsonArray() },
+                    },
+                },
+                ["budget"] = new JsonObject { ["remainingMs"] = 10000 },
+            },
+        });
+        Assert.Equal("finished", pressRes["result"]?["report"]?["report"]?["outcome"]?["kind"]?.GetValue<string>());
+        Assert.Equal(new[] { "a", "+", "@", "Enter" }, host.DispatchedChords);
+    }
+
+    [Fact]
+    public async Task CreateTarget_AdoptsQueuedUserSharedTab_EvenWhenCurrentTargetCountPositive()
+    {
+        var host = new FakeEndpointHost();
+        host.LiveTabs.Add(new CdpTabTarget("cdp-shifter-2", "page", "Shifter Proxy", "https://shifter.io/proxy", "ws://127.0.0.1:9222/devtools/page/cdp-shifter-2"));
+        var engine = new BrowserEndpointV1Engine(host, runtimeIncarnation: "inst-q");
+        engine.UpdateConnectionGeneration(1);
+        const string nodeId = "chrome-ext.q";
+
+        async Task<JsonObject> CallAsync(string reqId, string method, JsonObject p)
+        {
+            var reply = await engine.ExecuteInvokeAsync(WrapEnvelope(nodeId, "inst-q", 1, reqId, method, p), nodeId, 1, CancellationToken.None);
+            return (JsonObject)JsonNode.Parse(reply.PayloadJson)!;
+        }
+
+        var reg = await CallAsync("r1", "browser.task.register", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-q",
+            ["operation_id"] = "op-1",
+            ["operation_sequence"] = 1,
+            ["browser_task_id"] = "bt-q",
+            ["storage_mode"] = "shared",
+            ["navigation_consent_mode"] = "enforced",
+        });
+        var bid = reg["result"]!["binding_id"]!.GetValue<string>();
+
+        // 第一个目标接管初始共享标签 cdp-shared-1
+        var t1 = await CallAsync("r2", "browser.task.create_target", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-q",
+            ["operation_id"] = "op-2",
+            ["operation_sequence"] = 2,
+            ["binding_id"] = bid,
+            ["url"] = "about:blank",
+        });
+        Assert.Equal("tab:1", t1["result"]?["target_id"]?.GetValue<string>());
+        Assert.Equal("cdp-shared-1", host.LastAttachedTabId);
+
+        // 用户随后在 Chrome 里打开 Shifter 标签并点击「共享此标签」-> 入队 QueueUserSharedTab
+        host.SharedTabIds.Add("cdp-shifter-2");
+        engine.QueueUserSharedTab("cdp-shifter-2");
+
+        // 即使 currentTargetCount == 1，下一次 create_target 必须直接接管并前置 cdp-shifter-2，而非开空白页！
+        var t2 = await CallAsync("r3", "browser.task.create_target", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-q",
+            ["operation_id"] = "op-3",
+            ["operation_sequence"] = 3,
+            ["binding_id"] = bid,
+            ["url"] = "about:blank",
+        });
+        Assert.Equal("tab:2", t2["result"]?["target_id"]?.GetValue<string>());
+        Assert.Equal("cdp-shifter-2", host.LastAttachedTabId);
+        Assert.Contains("cdp-shifter-2", host.ActivatedTabIds);
+
+        // 再调用一次 create_target（队列已空）-> 创建全新的 about:blank 容器标签，不误抢用户标签
+        var t3 = await CallAsync("r4", "browser.task.create_target", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-q",
+            ["operation_id"] = "op-4",
+            ["operation_sequence"] = 4,
+            ["binding_id"] = bid,
+            ["url"] = "about:blank",
+        });
+        Assert.Equal("tab:3", t3["result"]?["target_id"]?.GetValue<string>());
+        Assert.StartsWith("cdp-new-", host.LastAttachedTabId);
+
+        // 任务退役只关闭自建标签，绝不关闭用户共享的 cdp-shared-1 与 cdp-shifter-2
+        await CallAsync("r5", "browser.task.retire", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-q",
+            ["operation_id"] = "op-5",
+            ["operation_sequence"] = 5,
+            ["binding_id"] = bid,
+        });
+        Assert.DoesNotContain("cdp-shared-1", host.ClosedTabIds);
+        Assert.DoesNotContain("cdp-shifter-2", host.ClosedTabIds);
+        Assert.Single(host.ClosedTabIds);
+    }
+
+    [Fact]
+    public async Task EndToEnd_MultiFrameCrossOriginIframe_ObserveFillFillAtAndHonestMismatchSuppression()
+    {
+        using var tcp = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        tcp.Start();
+        var port = ((System.Net.IPEndPoint)tcp.LocalEndpoint).Port;
+        tcp.Stop();
+
+        using var listener = new System.Net.HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var iframeEmailValue = "";
+        var iframePasswordValue = "";
+        var activeElementInIframe = "";
+        var rejectInserts = false;
+        var focusEmulationEnabled = false;
+        var sawBlockedLocalIframeWorld = false;
+        var cdpInsertCalls = new List<string>();
+        var cdpClickCoords = new List<(double X, double Y)>();
+        var cdpKeyEvents = new List<string>();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                System.Net.HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); }
+                catch { break; }
+
+                if (ctx.Request.IsWebSocketRequest)
+                {
+                    var wsCtx = await ctx.AcceptWebSocketAsync(null);
+                    _ = Task.Run(async () =>
+                    {
+                        var ws = wsCtx.WebSocket;
+                        var buf = new byte[64 * 1024];
+                        while (ws.State == System.Net.WebSockets.WebSocketState.Open && !cts.IsCancellationRequested)
+                        {
+                            var res = await ws.ReceiveAsync(buf, cts.Token);
+                            if (res.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) break;
+                            using var doc = JsonDocument.Parse(System.Text.Encoding.UTF8.GetString(buf, 0, res.Count));
+                            var id = doc.RootElement.GetProperty("id").GetInt32();
+                            var method = doc.RootElement.GetProperty("method").GetString() ?? "";
+                            var hasParams = doc.RootElement.TryGetProperty("params", out var pEl) && pEl.ValueKind == JsonValueKind.Object;
+
+                            object resultObj = new { };
+                            if (method == "Emulation.setFocusEmulationEnabled" && hasParams)
+                            {
+                                focusEmulationEnabled = pEl.TryGetProperty("enabled", out var eEl) && eEl.ValueKind == JsonValueKind.True;
+                            }
+                            else if (method == "Page.getFrameTree")
+                            {
+                                // 模拟 Shifter 2 级跨源 iframe + 一个应被 SSRF 拦掉的 127.0.0.1 恶意子帧
+                                resultObj = new
+                                {
+                                    frameTree = new
+                                    {
+                                        frame = new { id = "MAIN", url = "https://shifter.io/proxy" },
+                                        childFrames = new object[]
+                                        {
+                                            new
+                                            {
+                                                frame = new { id = "IFRAME_WRAP", url = "https://web.p.shifter.io/wrap" },
+                                                childFrames = new object[]
+                                                {
+                                                    new { frame = new { id = "IFRAME_MUSE", url = "https://web.p.shifter.io/muse-login" } },
+                                                },
+                                            },
+                                            new { frame = new { id = "IFRAME_SSRF", url = "http://127.0.0.1:9222/json/list" } },
+                                        },
+                                    },
+                                };
+                            }
+                            else if (method == "DOM.getFrameOwner" && hasParams)
+                            {
+                                var fid = pEl.GetProperty("frameId").GetString() ?? "";
+                                var bn = fid switch { "IFRAME_WRAP" => 101, "IFRAME_MUSE" => 102, "IFRAME_SSRF" => 103, _ => 0 };
+                                resultObj = new { backendNodeId = bn };
+                            }
+                            else if (method == "DOM.getBoxModel" && hasParams)
+                            {
+                                // 顶层视口坐标 y=56（Shifter 顶栏高度 56px）
+                                resultObj = new { model = new { content = new double[] { 0, 56, 1037, 56, 1037, 739, 0, 739 } } };
+                            }
+                            else if (method == "Page.createIsolatedWorld" && hasParams)
+                            {
+                                var fid = pEl.GetProperty("frameId").GetString() ?? "";
+                                if (fid == "IFRAME_SSRF") sawBlockedLocalIframeWorld = true;
+                                var ctxId = fid switch { "IFRAME_WRAP" => 201, "IFRAME_MUSE" => 202, _ => 299 };
+                                resultObj = new { executionContextId = ctxId };
+                            }
+                            else if (method == "Input.dispatchMouseEvent" && hasParams)
+                            {
+                                var mType = pEl.GetProperty("type").GetString() ?? "";
+                                if (mType == "mousePressed")
+                                {
+                                    var mx = pEl.GetProperty("x").GetDouble();
+                                    var my = pEl.GetProperty("y").GetDouble();
+                                    cdpClickCoords.Add((mx, my));
+                                    // 点击 iframe 内 email 输入框区域 (315, 475) 或密码框区域 (315, 535)
+                                    if (my >= 440 && my <= 505) activeElementInIframe = "email";
+                                    else if (my >= 510 && my <= 570) activeElementInIframe = "password";
+                                    else activeElementInIframe = "";
+                                }
+                            }
+                            else if (method == "Input.dispatchKeyEvent" && hasParams)
+                            {
+                                var kType = pEl.GetProperty("type").GetString() ?? "";
+                                var key = pEl.TryGetProperty("key", out var kEl) ? (kEl.GetString() ?? "") : "";
+                                var mods = pEl.TryGetProperty("modifiers", out var mdEl) ? mdEl.GetInt32() : 0;
+                                if (kType is "rawKeyDown" or "keyDown")
+                                {
+                                    cdpKeyEvents.Add($"{mods}:{key}");
+                                    if (key == "Backspace" && !rejectInserts)
+                                    {
+                                        if (activeElementInIframe == "email") iframeEmailValue = "";
+                                        else if (activeElementInIframe == "password") iframePasswordValue = "";
+                                    }
+                                }
+                            }
+                            else if (method == "Input.insertText" && hasParams)
+                            {
+                                var txt = pEl.GetProperty("text").GetString() ?? "";
+                                cdpInsertCalls.Add(txt);
+                                if (!rejectInserts)
+                                {
+                                    if (activeElementInIframe == "email") iframeEmailValue += txt;
+                                    else if (activeElementInIframe == "password") iframePasswordValue += txt;
+                                }
+                            }
+                            else if (method == "Runtime.evaluate" && hasParams)
+                            {
+                                var expr = pEl.GetProperty("expression").GetString() ?? "";
+                                var ctxId = pEl.TryGetProperty("contextId", out var cEl) && cEl.TryGetInt32(out var cid) ? cid : 0;
+
+                                if (string.Equals(expr.Trim(), "location.href || ''", StringComparison.Ordinal))
+                                {
+                                    resultObj = new { result = new { value = "https://shifter.io/proxy" } };
+                                }
+                                else if (expr.Contains("contentType", StringComparison.Ordinal))
+                                {
+                                    var info = JsonSerializer.Serialize(new
+                                    {
+                                        url = "https://shifter.io/proxy",
+                                        title = "Shifter Web Proxy",
+                                        contentType = "text/html",
+                                        readyState = "complete",
+                                        width = 1037,
+                                        height = 739,
+                                        deviceScaleFactor = 1.0,
+                                        scrollX = 0,
+                                        scrollY = 0,
+                                        scrollMaxY = 0,
+                                    });
+                                    resultObj = new { result = new { value = info } };
+                                }
+                                else if (expr.Contains("untrusted_web_content", StringComparison.Ordinal))
+                                {
+                                    if (ctxId == 0)
+                                    {
+                                        var topObs = JsonSerializer.Serialize(new
+                                        {
+                                            url = "https://shifter.io/proxy",
+                                            title = "Shifter Web Proxy",
+                                            untrusted_web_content = true,
+                                            viewport = new { width = 1037, height = 739 },
+                                            scroll = new { x = 0, y = 0 },
+                                            text = "Shifter Proxy Toolbar",
+                                            elements = new object[]
+                                            {
+                                                new { ref_ = "@e1", tag = "input", role = "textbox", type = "url", label = "Proxy URL", value = "https://muse.ai", x = 300, y = 28 },
+                                            },
+                                        }).Replace("\"ref_\":", "\"ref\":");
+                                        resultObj = new { result = new { value = topObs } };
+                                    }
+                                    else if (ctxId == 201)
+                                    {
+                                        var wrapObs = JsonSerializer.Serialize(new
+                                        {
+                                            url = "https://web.p.shifter.io/wrap",
+                                            title = "",
+                                            untrusted_web_content = true,
+                                            viewport = new { width = 1037, height = 683 },
+                                            scroll = new { x = 0, y = 0 },
+                                            text = "",
+                                            elements = Array.Empty<object>(),
+                                        });
+                                        resultObj = new { result = new { value = wrapObs } };
+                                    }
+                                    else if (ctxId == 202)
+                                    {
+                                        // 子帧内 email 输入框 frame-local y=419 -> 加 offsetY=56 后视口 y=475
+                                        var museObs = JsonSerializer.Serialize(new
+                                        {
+                                            url = "https://web.p.shifter.io/muse-login",
+                                            title = "Sign in to Muse",
+                                            untrusted_web_content = true,
+                                            viewport = new { width = 1037, height = 683 },
+                                            scroll = new { x = 0, y = 0 },
+                                            text = "Sign in with email",
+                                            elements = new object[]
+                                            {
+                                                new { ref_ = "@e2", tag = "input", role = "textbox", type = "email", label = "Email", value = iframeEmailValue, x = 315, y = 475 },
+                                                new { ref_ = "@e3", tag = "input", role = "textbox", type = "password", label = "[REDACTED_PASSWORD]", value = "[REDACTED_PASSWORD]", x = 315, y = 535 },
+                                            },
+                                        }).Replace("\"ref_\":", "\"ref\":");
+                                        resultObj = new { result = new { value = museObs } };
+                                    }
+                                }
+                                else if (expr.Contains("nonTextTypes", StringComparison.Ordinal) && expr.Contains("findRef", StringComparison.Ordinal))
+                                {
+                                    // BuildInspectEditableRefJs
+                                    if (ctxId == 202 && expr.Contains("\"@e2\"", StringComparison.Ordinal))
+                                    {
+                                        var insp = JsonSerializer.Serialize(new { ok = true, x = 315.0, y = 419.0, editable = true, sensitive = false, value = iframeEmailValue, valueLength = iframeEmailValue.Length, tag = "input", isContentEditable = false });
+                                        resultObj = new { result = new { value = insp } };
+                                    }
+                                    else if (ctxId == 202 && expr.Contains("\"@e3\"", StringComparison.Ordinal))
+                                    {
+                                        var insp = JsonSerializer.Serialize(new { ok = true, x = 315.0, y = 479.0, editable = true, sensitive = true, value = "", valueLength = iframePasswordValue.Length, tag = "input", isContentEditable = false });
+                                        resultObj = new { result = new { value = insp } };
+                                    }
+                                    else
+                                    {
+                                        resultObj = new { result = new { value = "{\"error\":\"Element not found\",\"notFound\":true}" } };
+                                    }
+                                }
+                                else if (expr.Contains("nonTextTypes", StringComparison.Ordinal) && expr.Contains("document.activeElement", StringComparison.Ordinal))
+                                {
+                                    // BuildInspectActiveEditableJs
+                                    if (ctxId == 202 && activeElementInIframe == "email")
+                                    {
+                                        var insp = JsonSerializer.Serialize(new { editable = true, sensitive = false, value = iframeEmailValue, valueLength = iframeEmailValue.Length, tag = "input" });
+                                        resultObj = new { result = new { value = insp } };
+                                    }
+                                    else if (ctxId == 202 && activeElementInIframe == "password")
+                                    {
+                                        var insp = JsonSerializer.Serialize(new { editable = true, sensitive = true, value = "", valueLength = iframePasswordValue.Length, tag = "input" });
+                                        resultObj = new { result = new { value = insp } };
+                                    }
+                                    else
+                                    {
+                                        resultObj = new { result = new { value = "{\"editable\":false}" } };
+                                    }
+                                }
+                                else if (expr.Contains("exact:(cur===exp)", StringComparison.Ordinal))
+                                {
+                                    // BuildVerifyEditableRefJs / BuildVerifyActiveEditableJs
+                                    var isPwdTarget = expr.Contains("\"@e3\"", StringComparison.Ordinal) || (!expr.Contains("findRef", StringComparison.Ordinal) && activeElementInIframe == "password");
+                                    var cur = isPwdTarget ? iframePasswordValue : iframeEmailValue;
+                                    var expMatch = false;
+                                    var mIdx = expr.IndexOf("var exp=", StringComparison.Ordinal);
+                                    if (mIdx >= 0)
+                                    {
+                                        var lineEnd = expr.IndexOf(";\n", mIdx, StringComparison.Ordinal);
+                                        if (lineEnd < 0) lineEnd = expr.IndexOf(";\r", mIdx, StringComparison.Ordinal);
+                                        if (lineEnd > mIdx)
+                                        {
+                                            var expLiteral = expr[(mIdx + 8)..lineEnd];
+                                            try { var expVal = JsonSerializer.Deserialize<string>(expLiteral) ?? ""; expMatch = string.Equals(cur, expVal, StringComparison.Ordinal); } catch { }
+                                        }
+                                    }
+                                    var ver = JsonSerializer.Serialize(new
+                                    {
+                                        ok = true,
+                                        sensitive = isPwdTarget,
+                                        value = isPwdTarget ? "[REDACTED_PASSWORD]" : cur,
+                                        valueLength = cur.Length,
+                                        exact = expMatch,
+                                    });
+                                    resultObj = new { result = new { value = ver } };
+                                }
+                                else if (expr.Contains("el._valueTracker", StringComparison.Ordinal))
+                                {
+                                    // Fallback DOM setter: 仅在 !rejectInserts 时模拟成功
+                                    resultObj = new { result = new { value = "{\"ok\":true}" } };
+                                }
+                                else if (expr.Contains("document.readyState", StringComparison.Ordinal))
+                                {
+                                    resultObj = new { result = new { value = "\"complete\"" } };
+                                }
+                                else
+                                {
+                                    resultObj = new { result = new { value = "{\"ok\":true}" } };
+                                }
+                            }
+
+                            var reply = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { id, result = resultObj }));
+                            await ws.SendAsync(reply, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token);
+                        }
+                    }, cts.Token);
+                    continue;
+                }
+
+                var path = ctx.Request.Url?.AbsolutePath ?? "";
+                if (path == "/json/list" || path == "/json")
+                {
+                    var arr = new[]
+                    {
+                        new
+                        {
+                            id = "SHIFTER-TAB-1",
+                            type = "page",
+                            title = "Shifter Web Proxy",
+                            url = "https://shifter.io/proxy",
+                            webSocketDebuggerUrl = $"ws://127.0.0.1:{port}/devtools/page/SHIFTER-TAB-1",
+                        },
+                    };
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(arr));
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.OutputStream.WriteAsync(bytes, cts.Token);
+                    ctx.Response.Close();
+                }
+                else
+                {
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.Close();
+                }
+            }
+        }, cts.Token);
+
+        try
+        {
+            await using var companion = new LocalBrowserCompanionService { EndpointFullControl = true };
+            var ep = new CdpBrowserEndpoint(port, "Chrome/159.0", "Mozilla/5.0", $"ws://127.0.0.1:{port}/devtools/browser/1");
+            await companion.ConnectEndpointAsync(1, ep, autoAttachFirstTab: true, autoAuthorizeFirstTab: true, cts.Token);
+            Assert.True(focusEmulationEnabled);
+
+            var engine = companion.EndpointEngine;
+            engine.UpdateConnectionGeneration(1);
+            const string nodeId = "chrome-ext.shifter";
+
+            async Task<JsonObject> CallAsync(string reqId, string method, JsonObject p)
+            {
+                var reply = await engine.ExecuteInvokeAsync(
+                    WrapEnvelope(nodeId, engine.RuntimeIncarnation, 1, reqId, method, p), nodeId, 1, cts.Token);
+                Assert.True(reply.TransportOk);
+                return (JsonObject)JsonNode.Parse(reply.PayloadJson)!;
+            }
+
+            var reg = await CallAsync("r1", "browser.task.register", new JsonObject
+            {
+                ["expected_websocket_generation"] = 1,
+                ["expected_browser_instance_id"] = engine.RuntimeIncarnation,
+                ["operation_id"] = "op-1",
+                ["operation_sequence"] = 1,
+                ["browser_task_id"] = "bt-shifter",
+                ["storage_mode"] = "shared",
+                ["navigation_consent_mode"] = "enforced",
+            });
+            var bid = reg["result"]!["binding_id"]!.GetValue<string>();
+            await CallAsync("r2", "browser.task.create_target", new JsonObject
+            {
+                ["expected_websocket_generation"] = 1,
+                ["expected_browser_instance_id"] = engine.RuntimeIncarnation,
+                ["operation_id"] = "op-2",
+                ["operation_sequence"] = 2,
+                ["binding_id"] = bid,
+                ["url"] = "about:blank",
+            });
+            var prep = await CallAsync("r3", "page.prepare", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-prep",
+                    ["scope"] = new JsonObject
+                    {
+                        ["task"] = new JsonObject { ["browserTaskId"] = "bt-shifter", ["bindingId"] = bid },
+                        ["nativePage"] = new JsonObject { ["kind"] = "cdpTarget", ["browserInstanceId"] = engine.RuntimeIncarnation, ["targetId"] = "tab:1" },
+                        ["generation"] = 1,
+                        ["storageMode"] = "shared",
+                    },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            var pageRef = prep["result"]!["page"]!.GetValue<string>();
+
+            // 1. page.observe 必须穿透 2 级跨源 iframe 发现 [e2] Email 与 [e3] Password，并彻底屏蔽 127.0.0.1 SSRF 子帧
+            var obsRes = await CallAsync("r4", "page.observe", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-obs",
+                    ["page"] = pageRef,
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-shifter", ["bindingId"] = bid },
+                    ["command"] = new JsonObject { ["kind"] = "observe" },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            var obsText = obsRes["result"]?["report"]?["report"]?["observation"]?["observation"]?["text"]?.GetValue<string>() ?? "";
+            Assert.Contains("[e2]", obsText);
+            Assert.Contains("Sign in with email", obsText);
+            Assert.Contains("[REDACTED_PASSWORD]", obsText);
+            Assert.False(sawBlockedLocalIframeWorld);
+
+            // 2. page.perform(fill @e2) 通过真实可信 CDP 点击 (315, 475) + Input.insertText 写入跨源 iframe 邮箱并诚实验证 exact
+            var fillEmail = await CallAsync("r5", "page.perform", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-fill-email",
+                    ["page"] = pageRef,
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-shifter", ["bindingId"] = bid },
+                    ["command"] = new JsonObject
+                    {
+                        ["kind"] = "fill",
+                        ["element"] = new JsonObject { ["ref"] = "e2", ["scope"] = "s1" },
+                        ["text"] = "user+test@example.com",
+                        ["mode"] = "replace",
+                        ["entry"] = "typing",
+                    },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            var fillReceipt = fillEmail["result"]?["report"]?["report"]?["receipt"]?["receipt"] as JsonObject;
+            Assert.Equal("exact", fillReceipt?["verification"]?.GetValue<string>());
+            Assert.Equal("user+test@example.com", fillReceipt?["observedValue"]?.GetValue<string>());
+            Assert.Equal("user+test@example.com", iframeEmailValue);
+            Assert.Contains(cdpClickCoords, pt => Math.Abs(pt.X - 315) < 1 && Math.Abs(pt.Y - 475) < 1);
+            Assert.Contains("user+test@example.com", cdpInsertCalls);
+
+            // 3. page.perform(fillAt (315, 475)) 直接穿透跨源 iframe 替换邮箱（不再因顶帧命中 <IFRAME> 而报 not editable！）
+            var fillAtRes = await CallAsync("r6", "page.perform", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-fillat",
+                    ["page"] = pageRef,
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-shifter", ["bindingId"] = bid },
+                    ["command"] = new JsonObject
+                    {
+                        ["kind"] = "fillAt",
+                        ["point"] = new JsonObject { ["x"] = 315, ["y"] = 475 },
+                        ["text"] = "second@example.com",
+                        ["mode"] = "replace",
+                    },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            var fillAtReceipt = fillAtRes["result"]?["report"]?["report"]?["receipt"]?["receipt"] as JsonObject;
+            Assert.Equal("exact", fillAtReceipt?["verification"]?.GetValue<string>());
+            Assert.Equal("second@example.com", fillAtReceipt?["observedValue"]?.GetValue<string>());
+            Assert.Equal("second@example.com", iframeEmailValue);
+            Assert.Contains("2:a", cdpKeyEvents); // Ctrl+A
+            Assert.Contains("0:Backspace", cdpKeyEvents);
+
+            // 4. 跨源 iframe 密码框填充：verification=exact 且严禁回传明文密码
+            var fillPwd = await CallAsync("r7", "page.perform", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-fill-pwd",
+                    ["page"] = pageRef,
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-shifter", ["bindingId"] = bid },
+                    ["command"] = new JsonObject
+                    {
+                        ["kind"] = "fill",
+                        ["element"] = new JsonObject { ["ref"] = "e3", ["scope"] = "s1" },
+                        ["text"] = "SuperSecret123!",
+                        ["mode"] = "replace",
+                    },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            var pwdReceipt = fillPwd["result"]?["report"]?["report"]?["receipt"]?["receipt"] as JsonObject;
+            Assert.Equal("exact", pwdReceipt?["verification"]?.GetValue<string>());
+            Assert.Equal("[REDACTED_PASSWORD]", pwdReceipt?["observedValue"]?.GetValue<string>());
+            Assert.DoesNotContain("SuperSecret123!", fillPwd.ToJsonString());
+
+            // 5. 输入被目标页拒绝留空时：诚实返回 mismatch 并抑制 submit (suppressedByMismatch)
+            iframeEmailValue = "";
+            rejectInserts = true;
+            var mismatchRes = await CallAsync("r8", "page.perform", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-fill-fail",
+                    ["page"] = pageRef,
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-shifter", ["bindingId"] = bid },
+                    ["command"] = new JsonObject
+                    {
+                        ["kind"] = "fill",
+                        ["element"] = new JsonObject { ["ref"] = "e2", ["scope"] = "s1" },
+                        ["text"] = "blocked@example.com",
+                        ["mode"] = "replace",
+                        ["submit"] = new JsonObject { ["keys"] = new JsonArray { new JsonObject { ["key"] = new JsonObject { ["kind"] = "named", ["key"] = "enter" }, ["modifiers"] = new JsonArray() } } },
+                    },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            var mmReceipt = mismatchRes["result"]?["report"]?["report"]?["receipt"]?["receipt"] as JsonObject;
+            Assert.Equal("mismatch", mmReceipt?["verification"]?.GetValue<string>());
+            Assert.Equal("", mmReceipt?["observedValue"]?.GetValue<string>());
+            Assert.Equal("suppressedByMismatch", mmReceipt?["submit"]?.GetValue<string>());
         }
         finally
         {

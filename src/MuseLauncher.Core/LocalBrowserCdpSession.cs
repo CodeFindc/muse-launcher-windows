@@ -18,9 +18,22 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     private const int MaxActivityLogEntries = 500;
     private const int MaxCdpMessageBytes = 16 * 1024 * 1024;
 
+    public sealed record CdpFillOutcome(
+        bool Ok,
+        bool Sensitive,
+        string Verification,
+        string ObservedValue,
+        string? Error = null,
+        bool StaleRef = false,
+        bool NotActionable = false);
+
+    private sealed record FrameContextBinding(string FrameId, int? ContextId, double OffsetX, double OffsetY);
+
     private readonly object stateLock = new();
     private readonly HashSet<string> authorizedTabIds = new(StringComparer.Ordinal);
     private readonly List<BrowserActivityLogEntry> activityLog = new();
+    private readonly Dictionary<string, FrameContextBinding> refFrameMap = new(StringComparer.Ordinal);
+    private readonly List<FrameContextBinding> lastObservedFrames = new();
     private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> pendingCdp = new();
     private readonly SemaphoreSlim sendGate = new(1, 1);
     private readonly SemaphoreSlim attachGate = new(1, 1);
@@ -42,8 +55,28 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
     public event Action<BrowserActivityLogEntry>? ActivityLogged;
 
-    public void PauseForUserTakeover() => pausedByUser = true;
-    public void ResumeAgentControl() => pausedByUser = false;
+    public void PauseForUserTakeover()
+    {
+        pausedByUser = true;
+        _ = TrySetFocusEmulationAsync(false);
+    }
+
+    public void ResumeAgentControl()
+    {
+        pausedByUser = false;
+        _ = TrySetFocusEmulationAsync(true);
+    }
+
+    private async Task TrySetFocusEmulationAsync(bool enabled)
+    {
+        if (!IsConnected) return;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await SendCdpAsync("Emulation.setFocusEmulationEnabled", new { enabled }, cts.Token).ConfigureAwait(false);
+        }
+        catch { }
+    }
 
     public void AuthorizeTab(string tabId)
     {
@@ -134,9 +167,14 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 
             _ = Task.Run(() => ReceiveLoopAsync(socket, cts), CancellationToken.None);
 
-            // 开启基本域以便导航与脚本求值稳定工作
+            // 开启基本域以便导航、跨源 iframe 观测与失焦窗口可信输入稳定工作（对齐官方 Chrome 扩展）
             try { await SendCdpAsync("Page.enable", null, ct).ConfigureAwait(false); } catch { }
             try { await SendCdpAsync("Runtime.enable", null, ct).ConfigureAwait(false); } catch { }
+            try { await SendCdpAsync("DOM.enable", null, ct).ConfigureAwait(false); } catch { }
+            if (!pausedByUser)
+            {
+                try { await SendCdpAsync("Emulation.setFocusEmulationEnabled", new { enabled = true }, ct).ConfigureAwait(false); } catch { }
+            }
         }
         finally
         {
@@ -170,6 +208,8 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             ActiveTabId = "";
             ActiveTabUrl = "";
             ActiveTabTitle = "";
+            refFrameMap.Clear();
+            lastObservedFrames.Clear();
         }
         try { oldCts?.Cancel(); } catch { }
         FailAllPending(new OperationCanceledException("CDP 连接已关闭"));
@@ -432,7 +472,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 var mode = GetStr(args, "read");
                 if (string.IsNullOrEmpty(mode)) mode = "text";
                 var attr = GetStr(args, "attribute");
-                var readJson = await EvaluateJsonAsync(BuildReadRefJs(refId, mode, attr), ct).ConfigureAwait(false);
+                var readJson = await EvaluateForRefInternalAsync(refId, BuildReadRefJs(refId, mode, attr), ct).ConfigureAwait(false);
                 var okRes = new BrowserActionResult(true, cmd, $"已读取 {refId} ({mode})", readJson);
                 LogActivity(cmd, refId, true, $"read {mode}");
                 return okRes;
@@ -442,7 +482,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             {
                 var refId = RequireRef(args);
                 await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
-                var focusJson = await EvaluateJsonAsync(BuildFocusRefJs(refId), ct).ConfigureAwait(false);
+                var focusJson = await EvaluateForRefInternalAsync(refId, BuildFocusRefJs(refId), ct).ConfigureAwait(false);
                 var okRes = new BrowserActionResult(true, cmd, $"已聚焦 {refId}", focusJson);
                 LogActivity(cmd, refId, true, "focused");
                 return okRes;
@@ -519,21 +559,18 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 var text = GetStr(args, "text");
                 var append = GetBool(args, "append", false);
                 var submit = GetBool(args, "submit", false);
-                var fillJson = await EvaluateJsonAsync(BuildFillRefJs(refId, text, append), ct).ConfigureAwait(false);
-                using (var d = JsonDocument.Parse(fillJson))
-                {
-                    if (d.RootElement.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String)
-                        throw new InvalidOperationException(errEl.GetString());
-                }
-                if (submit)
+                var fillOutcome = await FillElementInternalAsync(refId, text, append, ct).ConfigureAwait(false);
+                if (!fillOutcome.Ok)
+                    throw new InvalidOperationException(fillOutcome.Error ?? "输入失败");
+                if (submit && !string.Equals(fillOutcome.Verification, "mismatch", StringComparison.Ordinal))
                 {
                     await DispatchKeyChordAsync("Enter", ct).ConfigureAwait(false);
                     await Task.Delay(400, ct).ConfigureAwait(false);
                     await WaitForDocumentReadyAsync(ct, timeoutMs: 4000).ConfigureAwait(false);
                 }
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
-                var okRes = new BrowserActionResult(true, cmd, $"已在 {refId} 填入 {text.Length} 字{(submit ? "并回车提交" : "")}", obs);
-                LogActivity(cmd, refId, true, $"fill len={text.Length} submit={submit}");
+                var okRes = new BrowserActionResult(true, cmd, $"已在 {refId} 填入 {text.Length} 字 ({fillOutcome.Verification}){(submit ? "并回车提交" : "")}", obs);
+                LogActivity(cmd, refId, true, $"fill len={text.Length} verify={fillOutcome.Verification} submit={submit}");
                 return okRes;
             }
 
@@ -542,7 +579,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 var refId = RequireRef(args);
                 await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var val = GetStr(args, "value");
-                var resJson = await EvaluateJsonAsync(BuildSelectRefJs(refId, val), ct).ConfigureAwait(false);
+                var resJson = await EvaluateForRefInternalAsync(refId, BuildSelectRefJs(refId, val), ct).ConfigureAwait(false);
                 using (var d = JsonDocument.Parse(resJson))
                 {
                     if (d.RootElement.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String)
@@ -559,7 +596,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 var refId = RequireRef(args);
                 await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 var checkedVal = GetBool(args, "checked", true);
-                var resJson = await EvaluateJsonAsync(BuildCheckRefJs(refId, checkedVal), ct).ConfigureAwait(false);
+                var resJson = await EvaluateForRefInternalAsync(refId, BuildCheckRefJs(refId, checkedVal), ct).ConfigureAwait(false);
                 using (var d = JsonDocument.Parse(resJson))
                 {
                     if (d.RootElement.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String)
@@ -578,7 +615,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 if (string.IsNullOrWhiteSpace(keys)) throw new ArgumentException("browser.press 需要 keys 参数");
                 await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(refId))
-                    await EvaluateJsonAsync(BuildFocusRefJs(refId), ct).ConfigureAwait(false);
+                    await EvaluateForRefInternalAsync(refId, BuildFocusRefJs(refId), ct).ConfigureAwait(false);
                 foreach (var chord in keys.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 {
                     await DispatchKeyChordAsync(chord.Trim(), ct).ConfigureAwait(false);
@@ -599,7 +636,10 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                 if (string.IsNullOrEmpty(dir)) dir = "down";
                 var pixels = Math.Clamp(GetInt(args, "pixels", 600), 50, 8000);
                 var edge = GetStr(args, "edge").ToLowerInvariant();
-                await EvaluateJsonAsync(BuildScrollJs(refId, dir, pixels, edge), ct).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(refId))
+                    await EvaluateForRefInternalAsync(refId, BuildScrollJs(refId, dir, pixels, edge), ct).ConfigureAwait(false);
+                else
+                    await EvaluateJsonAsync(BuildScrollJs("", dir, pixels, edge), ct).ConfigureAwait(false);
                 await Task.Delay(200, ct).ConfigureAwait(false);
                 var obs = await ObservePageAsync(ct).ConfigureAwait(false);
                 var okRes = new BrowserActionResult(true, cmd, $"已滚动 ({(string.IsNullOrEmpty(edge) ? $"{dir} {pixels}px" : edge)})", obs);
@@ -632,9 +672,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
                     {
                         ct.ThrowIfCancellationRequested();
                         await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
-                        var checkJson = await EvaluateJsonAsync(
-                            BuildWaitCheckJs(waitText, absentText, refId, state, expectedVal), ct).ConfigureAwait(false);
-                        if (checkJson == "true")
+                        if (await CheckWaitConditionMultiFrameInternalAsync(waitText, absentText, refId, state, expectedVal, ct).ConfigureAwait(false))
                         {
                             matched = true;
                             break;
@@ -753,6 +791,30 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     internal Task<(double X, double Y)> LocateElementCenterInternalAsync(string refId, CancellationToken ct)
         => LocateElementCenterAsync(refId, ct);
 
+    internal Task<string> ObservePageMultiFrameInternalAsync(CancellationToken ct)
+        => ObservePageMultiFrameCoreAsync(ct);
+
+    internal Task<string> EvaluateForRefInternalAsync(string refId, string expression, CancellationToken ct)
+        => EvaluateForRefCoreAsync(refId, expression, ct);
+
+    internal Task<CdpFillOutcome> FillElementInternalAsync(string refId, string text, bool append, CancellationToken ct)
+        => FillElementCoreAsync(refId, text, append, ct);
+
+    internal Task<CdpFillOutcome> FillAtPointInternalAsync(double x, double y, string text, bool append, CancellationToken ct)
+        => FillAtPointCoreAsync(x, y, text, append, ct);
+
+    internal Task<string> ReadPageMultiFrameInternalAsync(string readKind, CancellationToken ct)
+        => ReadPageMultiFrameCoreAsync(readKind, ct);
+
+    internal Task<bool> CheckWaitConditionMultiFrameInternalAsync(
+        string waitText,
+        string absentText,
+        string refId,
+        string state,
+        string expectedVal,
+        CancellationToken ct)
+        => CheckWaitConditionMultiFrameCoreAsync(waitText, absentText, refId, state, expectedVal, ct);
+
     internal void LogExternalActivity(string command, string target, bool ok, string detail)
         => LogActivity(command, target, ok, detail);
 
@@ -762,11 +824,11 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         if (title != null) ActiveTabTitle = LocalBrowserAgentProtocol.SanitizeUntrustedSingleLine(title, 160);
     }
 
-    /// <summary>抓取当前页面的脱敏文本 + @e1..@e120 交互元素表（密码字段一律替换为 [REDACTED_PASSWORD]），并补齐官方 session_id / tab_id。</summary>
+    /// <summary>抓取当前页面（含跨源 iframe 与开放 Shadow DOM）的脱敏文本 + @e1..@e120 交互元素表（密码字段一律替换为 [REDACTED_PASSWORD]），并补齐官方 session_id / tab_id。</summary>
     public async Task<string> ObservePageAsync(CancellationToken ct = default)
     {
         await EnsureCurrentPageUrlSafeAsync(ct).ConfigureAwait(false);
-        var json = await EvaluateJsonAsync(ObserveDomScript, ct).ConfigureAwait(false);
+        var json = await ObservePageMultiFrameCoreAsync(ct).ConfigureAwait(false);
         UpdateActiveMetaFromJson(json);
         return AttachSessionMetaToJson(json);
     }
@@ -829,54 +891,810 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         }
     }
 
+    private async Task<List<FrameContextBinding>> DiscoverFrameContextsAsync(CancellationToken ct)
+    {
+        const int maxFrames = 24;
+        var result = new List<FrameContextBinding>();
+        try
+        {
+            var treeResp = await SendCdpAsync("Page.getFrameTree", null, ct).ConfigureAwait(false);
+            if (!treeResp.TryGetProperty("frameTree", out var rootNode) || rootNode.ValueKind != JsonValueKind.Object)
+            {
+                result.Add(new FrameContextBinding("", null, 0, 0));
+                SaveObservedFrames(result);
+                return result;
+            }
+
+            var mainId = "";
+            if (rootNode.TryGetProperty("frame", out var mainFrame) && mainFrame.TryGetProperty("id", out var mainIdEl))
+                mainId = mainIdEl.GetString() ?? "";
+            result.Add(new FrameContextBinding(mainId, null, 0, 0));
+
+            var childFrames = new List<(string FrameId, string Url)>();
+            CollectChildFrames(rootNode, childFrames, maxFrames - 1);
+
+            foreach (var (frameId, frameUrl) in childFrames)
+            {
+                if (result.Count >= maxFrames) break;
+                if (!await IsChildFrameUrlAllowedAsync(frameUrl, ct).ConfigureAwait(false))
+                    continue;
+
+                try
+                {
+                    var ownerResp = await SendCdpAsync("DOM.getFrameOwner", new { frameId }, ct).ConfigureAwait(false);
+                    if (!ownerResp.TryGetProperty("backendNodeId", out var bnEl) || !bnEl.TryGetInt32(out var backendNodeId) || backendNodeId <= 0)
+                        continue;
+
+                    var boxResp = await SendCdpAsync("DOM.getBoxModel", new { backendNodeId }, ct).ConfigureAwait(false);
+                    if (!boxResp.TryGetProperty("model", out var modelEl)
+                        || !modelEl.TryGetProperty("content", out var contentEl)
+                        || contentEl.ValueKind != JsonValueKind.Array
+                        || contentEl.GetArrayLength() < 6)
+                    {
+                        continue;
+                    }
+
+                    // Chromium DOM.getBoxModel 的 content 顶点坐标已是顶层视口 CSS 坐标，无需叠加父帧偏移
+                    var ox = contentEl[0].GetDouble();
+                    var oy = contentEl[1].GetDouble();
+                    var w = Math.Abs(contentEl[2].GetDouble() - ox);
+                    var h = Math.Abs(contentEl[5].GetDouble() - oy);
+                    if (w < 12 || h < 12) continue;
+
+                    var worldResp = await SendCdpAsync("Page.createIsolatedWorld", new
+                    {
+                        frameId,
+                        worldName = "__muse_cdp",
+                        grantUniveralAccess = true,
+                    }, ct).ConfigureAwait(false);
+                    if (!worldResp.TryGetProperty("executionContextId", out var ctxEl) || !ctxEl.TryGetInt32(out var execCtxId) || execCtxId <= 0)
+                        continue;
+
+                    result.Add(new FrameContextBinding(frameId, execCtxId, ox, oy));
+                }
+                catch
+                {
+                    // 隐藏/已卸载/受限子帧安全跳过
+                }
+            }
+        }
+        catch
+        {
+            if (result.Count == 0)
+                result.Add(new FrameContextBinding("", null, 0, 0));
+        }
+
+        SaveObservedFrames(result);
+        return result;
+    }
+
+    private void SaveObservedFrames(List<FrameContextBinding> frames)
+    {
+        lock (stateLock)
+        {
+            lastObservedFrames.Clear();
+            lastObservedFrames.AddRange(frames);
+        }
+    }
+
+    private static void CollectChildFrames(JsonElement node, List<(string FrameId, string Url)> list, int cap)
+    {
+        if (list.Count >= cap) return;
+        if (!node.TryGetProperty("childFrames", out var children) || children.ValueKind != JsonValueKind.Array)
+            return;
+        foreach (var child in children.EnumerateArray())
+        {
+            if (list.Count >= cap) break;
+            if (child.TryGetProperty("frame", out var fEl) && fEl.ValueKind == JsonValueKind.Object)
+            {
+                var id = fEl.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String ? (idEl.GetString() ?? "") : "";
+                var url = fEl.TryGetProperty("url", out var uEl) && uEl.ValueKind == JsonValueKind.String ? (uEl.GetString() ?? "") : "";
+                if (!string.IsNullOrEmpty(id))
+                    list.Add((id, url));
+            }
+            CollectChildFrames(child, list, cap);
+        }
+    }
+
+    private static async Task<bool> IsChildFrameUrlAllowedAsync(string? rawUrl, CancellationToken ct)
+    {
+        var u = (rawUrl ?? "").Trim();
+        if (string.IsNullOrEmpty(u)
+            || string.Equals(u, "about:blank", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(u, "about:srcdoc", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (u.StartsWith("chrome://", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("edge://", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("devtools://", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)
+            || u.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(u, ct).ConfigureAwait(false) != null;
+    }
+
+    private async Task<string> ObservePageMultiFrameCoreAsync(CancellationToken ct)
+    {
+        var frames = await DiscoverFrameContextsAsync(ct).ConfigureAwait(false);
+        const int maxTotalElements = 120;
+        const int maxTotalText = 8500;
+
+        var mergedElements = new JsonArray();
+        var textSb = new StringBuilder(4096);
+        var newRefMap = new Dictionary<string, FrameContextBinding>(StringComparer.Ordinal);
+        var nextIdx = 1;
+
+        var topUrl = ActiveTabUrl;
+        var topTitle = ActiveTabTitle;
+        JsonNode? topViewport = null;
+        JsonNode? topScroll = null;
+        var observedFramesCount = 0;
+
+        for (var i = 0; i < frames.Count; i++)
+        {
+            var frame = frames[i];
+            var elQuota = Math.Max(0, maxTotalElements - mergedElements.Count);
+            var textQuota = Math.Max(0, maxTotalText - textSb.Length);
+            if (i > 0 && elQuota == 0 && textQuota < 120)
+                break;
+
+            string raw;
+            try
+            {
+                var script = BuildObserveFrameJs(nextIdx, elQuota, frame.OffsetX, frame.OffsetY, Math.Min(6500, Math.Max(200, textQuota)));
+                raw = await EvaluateJsonInContextAsync(script, frame.ContextId, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (i == 0)
+                {
+                    raw = await EvaluateJsonAsync(ObserveDomScript, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    continue;
+                }
+            }
+
+            if (JsonNode.Parse(raw) is not JsonObject fObj) continue;
+            observedFramesCount++;
+
+            if (i == 0)
+            {
+                topUrl = fObj["url"]?.GetValue<string>() ?? topUrl;
+                topTitle = fObj["title"]?.GetValue<string>() ?? topTitle;
+                topViewport = fObj["viewport"]?.DeepClone();
+                topScroll = fObj["scroll"]?.DeepClone();
+            }
+
+            if (fObj["elements"] is JsonArray els)
+            {
+                foreach (var node in els)
+                {
+                    if (node is not JsonObject elObj) continue;
+                    var refStr = elObj["ref"]?.GetValue<string>() ?? "";
+                    if (string.IsNullOrEmpty(refStr)) continue;
+                    if (i > 0) elObj["frame"] = i;
+                    mergedElements.Add(elObj.DeepClone());
+                    newRefMap[refStr] = frame;
+                    nextIdx++;
+                }
+            }
+
+            var fText = (fObj["text"]?.GetValue<string>() ?? "").Trim();
+            if (!string.IsNullOrEmpty(fText) && textSb.Length < maxTotalText)
+            {
+                if (textSb.Length > 0)
+                    textSb.AppendLine(i > 0 ? $"\n--- [Embedded Frame #{i}] ---" : "");
+                var rem = maxTotalText - textSb.Length;
+                textSb.Append(fText.Length <= rem ? fText : fText[..rem]);
+            }
+        }
+
+        lock (stateLock)
+        {
+            refFrameMap.Clear();
+            foreach (var kv in newRefMap)
+                refFrameMap[kv.Key] = kv.Value;
+        }
+
+        var merged = new JsonObject
+        {
+            ["url"] = topUrl ?? "",
+            ["title"] = topTitle ?? "",
+            ["untrusted_web_content"] = true,
+            ["viewport"] = topViewport ?? new JsonObject { ["width"] = 1280, ["height"] = 800 },
+            ["scroll"] = topScroll ?? new JsonObject { ["x"] = 0, ["y"] = 0 },
+            ["text"] = textSb.ToString(),
+            ["elements"] = mergedElements,
+            ["frame_count"] = observedFramesCount,
+        };
+        return merged.ToJsonString();
+    }
+
+    private FrameContextBinding? TryGetFrameForRef(string refId)
+    {
+        lock (stateLock)
+        {
+            return refFrameMap.TryGetValue(refId, out var b) ? b : null;
+        }
+    }
+
+    private List<FrameContextBinding> GetObservedFramesSnapshot()
+    {
+        lock (stateLock)
+        {
+            return lastObservedFrames.Count > 0
+                ? new List<FrameContextBinding>(lastObservedFrames)
+                : new List<FrameContextBinding> { new("", null, 0, 0) };
+        }
+    }
+
+    private async Task<(string Json, FrameContextBinding Frame)> EvaluateForRefWithFrameAsync(string refId, string expression, CancellationToken ct)
+    {
+        var primary = TryGetFrameForRef(refId);
+        if (primary != null)
+        {
+            try
+            {
+                var r = await EvaluateJsonInContextAsync(expression, primary.ContextId, ct).ConfigureAwait(false);
+                if (!IsElementNotFoundJson(r))
+                    return (r, primary);
+            }
+            catch { }
+        }
+
+        var frames = GetObservedFramesSnapshot();
+        string? lastResult = null;
+        FrameContextBinding lastFrame = primary ?? new FrameContextBinding("", null, 0, 0);
+        foreach (var f in frames)
+        {
+            if (primary != null && f.ContextId == primary.ContextId && string.Equals(f.FrameId, primary.FrameId, StringComparison.Ordinal))
+                continue;
+            try
+            {
+                var r = await EvaluateJsonInContextAsync(expression, f.ContextId, ct).ConfigureAwait(false);
+                lastResult = r;
+                lastFrame = f;
+                if (!IsElementNotFoundJson(r))
+                    return (r, f);
+            }
+            catch { }
+        }
+
+        if (lastResult != null)
+            return (lastResult, lastFrame);
+        var topRes = await EvaluateJsonAsync(expression, ct).ConfigureAwait(false);
+        return (topRes, new FrameContextBinding("", null, 0, 0));
+    }
+
+    private async Task<string> EvaluateForRefCoreAsync(string refId, string expression, CancellationToken ct)
+    {
+        var (json, _) = await EvaluateForRefWithFrameAsync(refId, expression, ct).ConfigureAwait(false);
+        return json;
+    }
+
+    private static bool IsElementNotFoundJson(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        return raw.Contains("Element not found", StringComparison.OrdinalIgnoreCase)
+               || raw.Contains("Select element not found", StringComparison.OrdinalIgnoreCase);
+    }
+
     private async Task<(double X, double Y)> LocateElementCenterAsync(string refId, CancellationToken ct)
     {
-        var rectJson = await EvaluateJsonAsync(BuildLocateRefJs(refId), ct).ConfigureAwait(false);
+        var (rectJson, frame) = await EvaluateForRefWithFrameAsync(refId, BuildLocateRefJs(refId), ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(rectJson);
         var root = doc.RootElement;
         if (root.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String)
             throw new InvalidOperationException(errEl.GetString());
-        var x = root.GetProperty("x").GetDouble();
-        var y = root.GetProperty("y").GetDouble();
+        var x = root.GetProperty("x").GetDouble() + frame.OffsetX;
+        var y = root.GetProperty("y").GetDouble() + frame.OffsetY;
         return (x, y);
+    }
+
+    private async Task<CdpFillOutcome> FillElementCoreAsync(string refId, string text, bool append, CancellationToken ct)
+    {
+        var (inspectJson, frame) = await EvaluateForRefWithFrameAsync(refId, BuildInspectEditableRefJs(refId), ct).ConfigureAwait(false);
+        using var inspDoc = JsonDocument.Parse(inspectJson);
+        var inspRoot = inspDoc.RootElement;
+        if (inspRoot.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String)
+        {
+            var errMsg = errEl.GetString() ?? "Element error";
+            var isNotFound = inspRoot.TryGetProperty("notFound", out var nf) && nf.ValueKind == JsonValueKind.True;
+            var isNotEditable = inspRoot.TryGetProperty("notEditable", out var ne) && ne.ValueKind == JsonValueKind.True;
+            return new CdpFillOutcome(false, false, "mismatch", "", Error: errMsg, StaleRef: isNotFound, NotActionable: isNotEditable);
+        }
+
+        var vx = inspRoot.GetProperty("x").GetDouble() + frame.OffsetX;
+        var vy = inspRoot.GetProperty("y").GetDouble() + frame.OffsetY;
+        var isSensitive = inspRoot.TryGetProperty("sensitive", out var sEl) && sEl.ValueKind == JsonValueKind.True;
+        var initialVal = isSensitive ? "" : (inspRoot.TryGetProperty("value", out var vEl) && vEl.ValueKind == JsonValueKind.String ? (vEl.GetString() ?? "") : "");
+        var initialLen = inspRoot.TryGetProperty("valueLength", out var vlEl) && vlEl.TryGetInt32(out var vl) ? vl : initialVal.Length;
+        var expectedText = append ? (isSensitive ? "" : initialVal + text) : text;
+
+        if (!pausedByUser)
+            await TrySetFocusEmulationAsync(true).ConfigureAwait(false);
+
+        // 1. 真实可信 CDP 鼠标点击 + DOM focus（确保跨源 iframe / React 19 / Shifter 代理真正激活焦点）
+        await DispatchTrustedClickAsync(vx, vy, ct).ConfigureAwait(false);
+        try { await EvaluateJsonInContextAsync(BuildFocusRefJs(refId), frame.ContextId, ct).ConfigureAwait(false); } catch { }
+        await Task.Delay(40, ct).ConfigureAwait(false);
+
+        // 2. 替换模式下先用可信 CDP Ctrl+A + Backspace 清空原内容
+        if (!append && initialLen > 0)
+        {
+            await DispatchSelectAllAndDeleteAsync(ct).ConfigureAwait(false);
+            await Task.Delay(25, ct).ConfigureAwait(false);
+        }
+
+        // 3. 通过真实可信 CDP Input.insertText 写入（绕过 monkey-patched prototype setter，完整触发 React/代理事件链）
+        var cdpInsertOk = false;
+        if (!string.IsNullOrEmpty(text))
+        {
+            try
+            {
+                await SendCdpAsync("Input.insertText", new { text }, ct).ConfigureAwait(false);
+                cdpInsertOk = true;
+            }
+            catch { }
+        }
+        else
+        {
+            cdpInsertOk = true;
+        }
+        await Task.Delay(60, ct).ConfigureAwait(false);
+
+        // 4. 诚实回读当前值（敏感密码仅在页内比对，绝不回传明文）
+        var (verification, observed) = await VerifyEditableRefValueAsync(refId, frame.ContextId, text, expectedText, append, isSensitive, initialLen, ct).ConfigureAwait(false);
+
+        // 5. 若 CDP insertText 未能命中预期（如无头 mock 或特殊受控组件），执行原生 setter + React _valueTracker 兜底并复验
+        if (!cdpInsertOk || string.Equals(verification, "mismatch", StringComparison.Ordinal))
+        {
+            try
+            {
+                await EvaluateJsonInContextAsync(BuildFillRefJs(refId, text, append), frame.ContextId, ct).ConfigureAwait(false);
+                await Task.Delay(40, ct).ConfigureAwait(false);
+                (verification, observed) = await VerifyEditableRefValueAsync(refId, frame.ContextId, text, expectedText, append, isSensitive, initialLen, ct).ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        return new CdpFillOutcome(
+            Ok: true,
+            Sensitive: isSensitive,
+            Verification: verification,
+            ObservedValue: isSensitive ? "[REDACTED_PASSWORD]" : observed);
+    }
+
+    private async Task<CdpFillOutcome> FillAtPointCoreAsync(double x, double y, string text, bool append, CancellationToken ct)
+    {
+        if (!pausedByUser)
+            await TrySetFocusEmulationAsync(true).ConfigureAwait(false);
+
+        // 1. 先派发真实可信 CDP 点击坐标：Chromium 命中测试自动穿透跨源 iframe（如 Shifter 内嵌 muse.ai）与 Shadow DOM！
+        await DispatchTrustedClickAsync(x, y, ct).ConfigureAwait(false);
+        await Task.Delay(50, ct).ConfigureAwait(false);
+
+        // 2. 扫描全帧查找实际获得焦点的可编辑元素（支持 top frame / 跨源子帧 / 开放 Shadow DOM）
+        var frames = await DiscoverFrameContextsAsync(ct).ConfigureAwait(false);
+        FrameContextBinding? activeFrame = null;
+        var isSensitive = false;
+        var initialVal = "";
+        var initialLen = 0;
+
+        for (var i = frames.Count - 1; i >= 0; i--)
+        {
+            var f = frames[i];
+            try
+            {
+                var insp = await EvaluateJsonInContextAsync(BuildInspectActiveEditableJs(), f.ContextId, ct).ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(insp);
+                var r = doc.RootElement;
+                if (r.TryGetProperty("editable", out var ed) && ed.ValueKind == JsonValueKind.True)
+                {
+                    activeFrame = f;
+                    isSensitive = r.TryGetProperty("sensitive", out var sEl) && sEl.ValueKind == JsonValueKind.True;
+                    initialVal = isSensitive ? "" : (r.TryGetProperty("value", out var vEl) && vEl.ValueKind == JsonValueKind.String ? (vEl.GetString() ?? "") : "");
+                    initialLen = r.TryGetProperty("valueLength", out var vlEl) && vlEl.TryGetInt32(out var vl) ? vl : initialVal.Length;
+                    break;
+                }
+            }
+            catch { }
+        }
+
+        // 3. 替换模式：可信 CDP Ctrl+A + Backspace
+        if (!append)
+        {
+            await DispatchSelectAllAndDeleteAsync(ct).ConfigureAwait(false);
+            await Task.Delay(25, ct).ConfigureAwait(false);
+        }
+
+        // 4. 可信 CDP Input.insertText
+        var cdpInsertOk = false;
+        if (!string.IsNullOrEmpty(text))
+        {
+            try
+            {
+                await SendCdpAsync("Input.insertText", new { text }, ct).ConfigureAwait(false);
+                cdpInsertOk = true;
+            }
+            catch { }
+        }
+        else
+        {
+            cdpInsertOk = true;
+        }
+        await Task.Delay(60, ct).ConfigureAwait(false);
+
+        if (activeFrame != null)
+        {
+            var expectedText = append ? (isSensitive ? "" : initialVal + text) : text;
+            var (verification, observed) = await VerifyActiveEditableValueAsync(activeFrame.ContextId, text, expectedText, append, isSensitive, initialLen, ct).ConfigureAwait(false);
+
+            if (!cdpInsertOk || string.Equals(verification, "mismatch", StringComparison.Ordinal))
+            {
+                try
+                {
+                    await EvaluateJsonInContextAsync(BuildFillActiveEditableJs(text, append), activeFrame.ContextId, ct).ConfigureAwait(false);
+                    await Task.Delay(40, ct).ConfigureAwait(false);
+                    (verification, observed) = await VerifyActiveEditableValueAsync(activeFrame.ContextId, text, expectedText, append, isSensitive, initialLen, ct).ConfigureAwait(false);
+                }
+                catch { }
+            }
+
+            return new CdpFillOutcome(
+                Ok: true,
+                Sensitive: isSensitive,
+                Verification: verification,
+                ObservedValue: isSensitive ? "[REDACTED_PASSWORD]" : observed);
+        }
+
+        // 若目标位于封闭 Shadow DOM 或暂无法获取孤立世界的子进程帧：若可信 CDP Input.insertText 成功执行，也绝不误报 "not editable"
+        if (cdpInsertOk)
+        {
+            return new CdpFillOutcome(
+                Ok: true,
+                Sensitive: false,
+                Verification: "transformed",
+                ObservedValue: text);
+        }
+
+        // 最后回退旧顶帧 JS fillAt（兼容不支持 Input.insertText 的单测 mock）
+        var fallbackJson = await EvaluateJsonAsync(BuildFillAtJs(x, y, text, append), ct).ConfigureAwait(false);
+        using var fbDoc = JsonDocument.Parse(fallbackJson);
+        if (fbDoc.RootElement.TryGetProperty("error", out var fbErr) && fbErr.ValueKind == JsonValueKind.String)
+            return new CdpFillOutcome(false, false, "mismatch", "", Error: fbErr.GetString(), NotActionable: true);
+        var fbSens = fbDoc.RootElement.TryGetProperty("sensitive", out var fbs) && fbs.ValueKind == JsonValueKind.True;
+        return new CdpFillOutcome(true, fbSens, "exact", fbSens ? "[REDACTED_PASSWORD]" : text);
+    }
+
+    private async Task DispatchTrustedClickAsync(double x, double y, CancellationToken ct)
+    {
+        await SendCdpAsync("Input.dispatchMouseEvent", new { type = "mouseMoved", x, y }, ct).ConfigureAwait(false);
+        await SendCdpAsync("Input.dispatchMouseEvent", new { type = "mousePressed", x, y, button = "left", clickCount = 1 }, ct).ConfigureAwait(false);
+        await SendCdpAsync("Input.dispatchMouseEvent", new { type = "mouseReleased", x, y, button = "left", clickCount = 1 }, ct).ConfigureAwait(false);
+    }
+
+    private async Task DispatchSelectAllAndDeleteAsync(CancellationToken ct)
+    {
+        await DispatchKeyChordAsync("Control+a", ct).ConfigureAwait(false);
+        await DispatchKeyChordAsync("Backspace", ct).ConfigureAwait(false);
+    }
+
+    private async Task<(string Verification, string Observed)> VerifyEditableRefValueAsync(
+        string refId,
+        int? contextId,
+        string insertedText,
+        string expectedText,
+        bool append,
+        bool isSensitive,
+        int initialLen,
+        CancellationToken ct)
+    {
+        try
+        {
+            var checkExpected = isSensitive && append ? "" : expectedText;
+            var raw = await EvaluateJsonInContextAsync(BuildVerifyEditableRefJs(refId, checkExpected), contextId, ct).ConfigureAwait(false);
+            return InterpretVerifyJson(raw, insertedText, expectedText, append, isSensitive, initialLen);
+        }
+        catch
+        {
+            return ("mismatch", "");
+        }
+    }
+
+    private async Task<(string Verification, string Observed)> VerifyActiveEditableValueAsync(
+        int? contextId,
+        string insertedText,
+        string expectedText,
+        bool append,
+        bool isSensitive,
+        int initialLen,
+        CancellationToken ct)
+    {
+        try
+        {
+            var checkExpected = isSensitive && append ? "" : expectedText;
+            var raw = await EvaluateJsonInContextAsync(BuildVerifyActiveEditableJs(checkExpected), contextId, ct).ConfigureAwait(false);
+            return InterpretVerifyJson(raw, insertedText, expectedText, append, isSensitive, initialLen);
+        }
+        catch
+        {
+            return ("mismatch", "");
+        }
+    }
+
+    private static (string Verification, string Observed) InterpretVerifyJson(
+        string raw,
+        string insertedText,
+        string expectedText,
+        bool append,
+        bool isSensitive,
+        int initialLen)
+    {
+        using var doc = JsonDocument.Parse(raw);
+        var root = doc.RootElement;
+        if (root.TryGetProperty("error", out _))
+            return ("mismatch", "");
+
+        var sens = isSensitive || (root.TryGetProperty("sensitive", out var sEl) && sEl.ValueKind == JsonValueKind.True);
+        var curLen = root.TryGetProperty("valueLength", out var vlEl) && vlEl.TryGetInt32(out var vl) ? vl : 0;
+        if (sens)
+        {
+            if (append)
+            {
+                var wantLen = initialLen + insertedText.Length;
+                return (curLen == wantLen ? "exact" : curLen > initialLen ? "transformed" : "mismatch", "[REDACTED_PASSWORD]");
+            }
+            var exact = root.TryGetProperty("exact", out var exEl) && exEl.ValueKind == JsonValueKind.True;
+            if (exact) return ("exact", "[REDACTED_PASSWORD]");
+            if (string.IsNullOrEmpty(insertedText) && curLen == 0) return ("exact", "[REDACTED_PASSWORD]");
+            return (curLen > 0 ? "transformed" : "mismatch", "[REDACTED_PASSWORD]");
+        }
+
+        var actual = root.TryGetProperty("value", out var vEl) && vEl.ValueKind == JsonValueKind.String ? (vEl.GetString() ?? "") : "";
+        if (string.Equals(actual, expectedText, StringComparison.Ordinal))
+            return ("exact", actual);
+        if (string.IsNullOrEmpty(insertedText) && string.IsNullOrEmpty(actual))
+            return ("exact", "");
+        if (!string.IsNullOrEmpty(actual)
+            && (string.Equals(actual.Trim(), expectedText.Trim(), StringComparison.Ordinal)
+                || (!string.IsNullOrEmpty(insertedText) && actual.Contains(insertedText, StringComparison.Ordinal))))
+        {
+            return ("transformed", actual);
+        }
+        return ("mismatch", actual);
+    }
+
+    private async Task<string> ReadPageMultiFrameCoreAsync(string readKind, CancellationToken ct)
+    {
+        var frames = await DiscoverFrameContextsAsync(ct).ConfigureAwait(false);
+        var script = BuildReadPageJs(readKind);
+        var sb = new StringBuilder(4096);
+        var cap = string.Equals(readKind, "html", StringComparison.OrdinalIgnoreCase) ? 32000 : 24000;
+
+        for (var i = 0; i < frames.Count && sb.Length < cap; i++)
+        {
+            try
+            {
+                var raw = await EvaluateJsonInContextAsync(script, frames[i].ContextId, ct).ConfigureAwait(false);
+                if (JsonNode.Parse(raw) is JsonObject o)
+                {
+                    var piece = (o["text"]?.GetValue<string>() ?? "").Trim();
+                    if (!string.IsNullOrEmpty(piece))
+                    {
+                        if (sb.Length > 0)
+                            sb.AppendLine(i > 0 ? $"\n--- [Embedded Frame #{i}] ---" : "");
+                        var rem = cap - sb.Length;
+                        sb.Append(piece.Length <= rem ? piece : piece[..rem]);
+                    }
+                }
+            }
+            catch { }
+        }
+        return sb.ToString();
+    }
+
+    private async Task<bool> CheckWaitConditionMultiFrameCoreAsync(
+        string waitText,
+        string absentText,
+        string refId,
+        string state,
+        string expectedVal,
+        CancellationToken ct)
+    {
+        if (!string.IsNullOrEmpty(refId))
+        {
+            var res = await EvaluateForRefCoreAsync(refId, BuildWaitCheckJs("", "", refId, state, expectedVal), ct).ConfigureAwait(false);
+            if (!string.Equals(res, "true", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        if (!string.IsNullOrEmpty(waitText) || !string.IsNullOrEmpty(absentText))
+        {
+            var frames = GetObservedFramesSnapshot();
+            var foundWait = string.IsNullOrEmpty(waitText);
+            foreach (var f in frames)
+            {
+                try
+                {
+                    if (!foundWait)
+                    {
+                        var r = await EvaluateJsonInContextAsync(BuildWaitCheckJs(waitText, "", "", "", ""), f.ContextId, ct).ConfigureAwait(false);
+                        if (string.Equals(r, "true", StringComparison.OrdinalIgnoreCase))
+                            foundWait = true;
+                    }
+                    if (!string.IsNullOrEmpty(absentText))
+                    {
+                        var rAbs = await EvaluateJsonInContextAsync(BuildWaitCheckJs("", absentText, "", "", ""), f.ContextId, ct).ConfigureAwait(false);
+                        if (!string.Equals(rAbs, "true", StringComparison.OrdinalIgnoreCase))
+                            return false;
+                    }
+                }
+                catch { }
+            }
+            if (!foundWait) return false;
+        }
+
+        return true;
     }
 
     private async Task DispatchKeyChordAsync(string chord, CancellationToken ct)
     {
-        var parts = chord.Split('+', StringSplitOptions.RemoveEmptyEntries);
-        var modifiers = 0;
-        var mainKey = parts.Length > 0 ? parts[^1] : chord;
-        for (var i = 0; i < parts.Length - 1; i++)
+        var (modifiers, mainKey) = ParseKeyChord(chord);
+
+        // Ctrl+A：在 Windows/Linux/macOS Chromium 中附带 commands:["selectAll"] 才能 100% 可靠全选（含跨源 iframe）
+        if (modifiers == 2 && string.Equals(mainKey, "a", StringComparison.OrdinalIgnoreCase))
         {
-            switch (parts[i].Trim().ToLowerInvariant())
+            await SendCdpAsync("Input.dispatchKeyEvent", new
             {
-                case "alt": modifiers |= 1; break;
-                case "control" or "ctrl": modifiers |= 2; break;
-                case "meta" or "cmd" or "command": modifiers |= 4; break;
-                case "shift": modifiers |= 8; break;
-            }
+                type = "rawKeyDown",
+                modifiers = 2,
+                key = "a",
+                code = "KeyA",
+                windowsVirtualKeyCode = 65,
+                nativeVirtualKeyCode = 65,
+                commands = new[] { "selectAll" },
+            }, ct).ConfigureAwait(false);
+            await SendCdpAsync("Input.dispatchKeyEvent", new
+            {
+                type = "keyUp",
+                modifiers = 2,
+                key = "a",
+                code = "KeyA",
+                windowsVirtualKeyCode = 65,
+                nativeVirtualKeyCode = 65,
+            }, ct).ConfigureAwait(false);
+            return;
         }
-        var (key, code, vk, text) = MapKey(mainKey);
+
+        // 无 Ctrl/Alt/Meta 修饰的单字符可打印按键（含 @ / . / + / _ / 中文 / 字母数字）：用 rawKeyDown + Input.insertText + keyUp，避免符号 VK 错位导致输不进邮箱
+        if ((modifiers & 7) == 0 && mainKey.Length == 1 && !char.IsControl(mainKey[0]) && mainKey[0] != ' ')
+        {
+            var ch = mainKey[0];
+            var (key, code, vk, _) = MapPrintableAsciiKey(ch);
+            if (vk > 0)
+            {
+                await SendCdpAsync("Input.dispatchKeyEvent", new
+                {
+                    type = "rawKeyDown",
+                    modifiers,
+                    key,
+                    code,
+                    windowsVirtualKeyCode = vk,
+                    nativeVirtualKeyCode = vk,
+                }, ct).ConfigureAwait(false);
+            }
+            await SendCdpAsync("Input.insertText", new { text = mainKey }, ct).ConfigureAwait(false);
+            if (vk > 0)
+            {
+                await SendCdpAsync("Input.dispatchKeyEvent", new
+                {
+                    type = "keyUp",
+                    modifiers,
+                    key,
+                    code,
+                    windowsVirtualKeyCode = vk,
+                    nativeVirtualKeyCode = vk,
+                }, ct).ConfigureAwait(false);
+            }
+            return;
+        }
+
+        var (mKey, mCode, mVk, mText) = MapKey(mainKey);
+        var hasCmdMod = (modifiers & 7) != 0;
+        var effectiveText = hasCmdMod ? "" : mText;
         await SendCdpAsync("Input.dispatchKeyEvent", new
         {
-            type = string.IsNullOrEmpty(text) ? "rawKeyDown" : "keyDown",
+            type = string.IsNullOrEmpty(effectiveText) ? "rawKeyDown" : "keyDown",
             modifiers,
-            key,
-            code,
-            windowsVirtualKeyCode = vk,
-            nativeVirtualKeyCode = vk,
-            text,
-            unmodifiedText = text,
+            key = mKey,
+            code = mCode,
+            windowsVirtualKeyCode = mVk,
+            nativeVirtualKeyCode = mVk,
+            text = effectiveText,
+            unmodifiedText = effectiveText,
         }, ct).ConfigureAwait(false);
         await SendCdpAsync("Input.dispatchKeyEvent", new
         {
             type = "keyUp",
             modifiers,
-            key,
-            code,
-            windowsVirtualKeyCode = vk,
-            nativeVirtualKeyCode = vk,
+            key = mKey,
+            code = mCode,
+            windowsVirtualKeyCode = mVk,
+            nativeVirtualKeyCode = mVk,
         }, ct).ConfigureAwait(false);
+    }
+
+    internal static (int Modifiers, string MainKey) ParseKeyChord(string chord)
+    {
+        if (string.IsNullOrEmpty(chord)) return (0, "");
+        var modifiers = 0;
+        var rest = chord;
+        while (rest.Length > 1)
+        {
+            var plusIdx = rest.IndexOf('+');
+            if (plusIdx <= 0 || plusIdx == rest.Length - 1 && rest.Length == 1)
+                break;
+            var prefix = rest[..plusIdx].Trim().ToLowerInvariant();
+            var bit = prefix switch
+            {
+                "alt" => 1,
+                "control" or "ctrl" => 2,
+                "meta" or "cmd" or "command" => 4,
+                "shift" => 8,
+                _ => 0,
+            };
+            if (bit == 0) break;
+            modifiers |= bit;
+            rest = rest[(plusIdx + 1)..];
+            if (rest.Length == 1) break;
+        }
+        return (modifiers, rest);
+    }
+
+    private static (string Key, string Code, int Vk, string Text) MapPrintableAsciiKey(char ch)
+    {
+        var s = ch.ToString();
+        if (ch is >= 'a' and <= 'z' or >= 'A' and <= 'Z')
+        {
+            var up = char.ToUpperInvariant(ch);
+            return (s, "Key" + up, up, s);
+        }
+        if (ch is >= '0' and <= '9')
+            return (s, "Digit" + ch, ch, s);
+
+        return ch switch
+        {
+            '@' => ("@", "Digit2", 50, "@"),
+            '!' => ("!", "Digit1", 49, "!"),
+            '#' => ("#", "Digit3", 51, "#"),
+            '$' => ("$", "Digit4", 52, "$"),
+            '%' => ("%", "Digit5", 53, "%"),
+            '^' => ("^", "Digit6", 54, "^"),
+            '&' => ("&", "Digit7", 55, "&"),
+            '*' => ("*", "Digit8", 56, "*"),
+            '(' => ("(", "Digit9", 57, "("),
+            ')' => (")", "Digit0", 48, ")"),
+            '-' or '_' => (s, "Minus", 189, s),
+            '=' or '+' => (s, "Equal", 187, s),
+            '.' or '>' => (s, "Period", 190, s),
+            ',' or '<' => (s, "Comma", 188, s),
+            '/' or '?' => (s, "Slash", 191, s),
+            ';' or ':' => (s, "Semicolon", 186, s),
+            '\'' or '"' => (s, "Quote", 222, s),
+            '[' or '{' => (s, "BracketLeft", 219, s),
+            ']' or '}' => (s, "BracketRight", 221, s),
+            '\\' or '|' => (s, "Backslash", 220, s),
+            '`' or '~' => (s, "Backquote", 192, s),
+            _ => (s, "", 0, s),
+        };
     }
 
     private static (string Key, string Code, int Vk, string Text) MapKey(string raw)
@@ -897,19 +1715,20 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
             "End" => ("End", "End", 35, ""),
             "PageUp" => ("PageUp", "PageUp", 33, ""),
             "PageDown" => ("PageDown", "PageDown", 34, ""),
-            var s when s.Length == 1 => (s, char.IsLetter(s[0]) ? "Key" + char.ToUpperInvariant(s[0]) : s, char.ToUpperInvariant(s[0]), s),
+            var s when s.Length == 1 => MapPrintableAsciiKey(s[0]),
             var s => (s, s, 0, ""),
         };
     }
 
-    private async Task<string> EvaluateJsonAsync(string expression, CancellationToken ct)
+    private Task<string> EvaluateJsonAsync(string expression, CancellationToken ct)
+        => EvaluateJsonInContextAsync(expression, null, ct);
+
+    private async Task<string> EvaluateJsonInContextAsync(string expression, int? contextId, CancellationToken ct)
     {
-        var result = await SendCdpAsync("Runtime.evaluate", new
-        {
-            expression,
-            returnByValue = true,
-            awaitPromise = true,
-        }, ct).ConfigureAwait(false);
+        object evalParams = contextId.HasValue
+            ? new { expression, contextId = contextId.Value, returnByValue = true, awaitPromise = true }
+            : new { expression, returnByValue = true, awaitPromise = true };
+        var result = await SendCdpAsync("Runtime.evaluate", evalParams, ct).ConfigureAwait(false);
 
         if (result.TryGetProperty("exceptionDetails", out var exEl))
         {
@@ -1238,17 +2057,326 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
 })();
 """;
 
+    private const string FindRefJsHelper = """
+function findRef(root,r){
+  var m=root.querySelector('[data-muse-ref="'+r+'"]');
+  if(m)return m;
+  var all=root.querySelectorAll('*');
+  for(var i=0;i<all.length;i++){
+    if(all[i].shadowRoot){
+      var sub=findRef(all[i].shadowRoot,r);
+      if(sub)return sub;
+    }
+  }
+  return null;
+}
+""";
+
+    private const string IsSensitiveJsHelper = """
+function isSens(el){
+  if(!el||el.nodeType!==1)return false;
+  var t=(el.type||'').toLowerCase();
+  if(t==='password')return true;
+  var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
+  if(ac.indexOf('password')>=0||ac.indexOf('cc-')>=0)return true;
+  var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
+  return /passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT';
+}
+""";
+
+    internal static string BuildObserveFrameJs(int startIdx, int maxElements, double offsetX, double offsetY, int maxTextChars = 6500)
+    {
+        var jOx = offsetX.ToString("G", System.Globalization.CultureInfo.InvariantCulture);
+        var jOy = offsetY.ToString("G", System.Globalization.CultureInfo.InvariantCulture);
+        var cap = Math.Clamp(maxElements, 0, 120);
+        var txtCap = Math.Clamp(maxTextChars, 200, 8500);
+        return $$"""
+(function(){
+  function clearRefs(root){
+    var st=root.querySelectorAll('[data-muse-ref]');
+    for(var s=0;s<st.length;s++)st[s].removeAttribute('data-muse-ref');
+    var all=root.querySelectorAll('*');
+    for(var k=0;k<all.length;k++){
+      if(all[k].shadowRoot)clearRefs(all[k].shadowRoot);
+    }
+  }
+  clearRefs(document);
+  function isSensitive(el){
+    if(!el)return false;
+    var t=(el.type||'').toLowerCase();
+    if(t==='password')return true;
+    var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
+    if(ac.indexOf('password')>=0||ac.indexOf('cc-')>=0)return true;
+    var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
+    if(/passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT')return true;
+    return false;
+  }
+  function isVisible(el){
+    if(!el||!el.getBoundingClientRect)return false;
+    if(el.hasAttribute&&el.hasAttribute('hidden'))return false;
+    if(el.getAttribute&&el.getAttribute('aria-hidden')==='true')return false;
+    var r=el.getBoundingClientRect();
+    if(r.width<2||r.height<2)return false;
+    var st=window.getComputedStyle(el);
+    if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.05)return false;
+    return true;
+  }
+  function isHiddenSubtree(el){
+    if(!el||el.nodeType!==1)return false;
+    var tag=(el.tagName||'').toUpperCase();
+    if(tag==='SCRIPT'||tag==='STYLE'||tag==='NOSCRIPT'||tag==='TEMPLATE'||tag==='SVG'||tag==='IFRAME')return true;
+    if(el.hasAttribute('hidden')||el.getAttribute('aria-hidden')==='true')return true;
+    if(isSensitive(el))return true;
+    var st=window.getComputedStyle(el);
+    if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.05)return true;
+    return false;
+  }
+  var selector='a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="switch"],[role="tab"],[role="menuitem"],[contenteditable="true"]';
+  var nodes=[];
+  function collectInteractive(root){
+    if(nodes.length>=400)return;
+    var list=root.querySelectorAll(selector);
+    for(var i=0;i<list.length&&nodes.length<400;i++)nodes.push(list[i]);
+    var all=root.querySelectorAll('*');
+    for(var k=0;k<all.length&&nodes.length<400;k++){
+      if(all[k].shadowRoot)collectInteractive(all[k].shadowRoot);
+    }
+  }
+  collectInteractive(document);
+  var elements=[];
+  var idx={{startIdx}};
+  var maxEl={{cap}};
+  var ox={{jOx}};
+  var oy={{jOy}};
+  for(var i=0;i<nodes.length&&elements.length<maxEl;i++){
+    var el=nodes[i];
+    if(!isVisible(el))continue;
+    var r=el.getBoundingClientRect();
+    var ref='@e'+(idx++);
+    el.setAttribute('data-muse-ref',ref);
+    var sens=isSensitive(el);
+    var label=(el.getAttribute('aria-label')||el.getAttribute('placeholder')||el.getAttribute('title')||el.innerText||el.value||'').replace(/\s+/g,' ').trim().slice(0,80);
+    if(sens)label='[REDACTED_PASSWORD]';
+    var val='';
+    if(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.tagName==='SELECT'){
+      val=sens?'[REDACTED_PASSWORD]':String(el.value||'').slice(0,80);
+    }else if(el.isContentEditable){
+      val=String(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim().slice(0,80);
+    }
+    var item={
+      ref:ref,
+      tag:el.tagName.toLowerCase(),
+      role:el.getAttribute('role')||'',
+      type:(el.type||'').toLowerCase(),
+      label:label,
+      x:Math.round(r.left+r.width/2+ox),
+      y:Math.round(r.top+r.height/2+oy)
+    };
+    if(val)item.value=val;
+    if(el.type==='checkbox'||el.type==='radio')item.checked=!!el.checked;
+    if(el.disabled)item.disabled=true;
+    elements.push(item);
+  }
+  var textChunks=[];
+  var textLen=0;
+  var maxTxt={{txtCap}};
+  try{
+    if(document.body){
+      var walk=function(node){
+        if(!node||textLen>=maxTxt)return;
+        if(node.nodeType===3){
+          var s=(node.nodeValue||'').replace(/[ \t\r\n]+/g,' ').trim();
+          if(s){
+            textChunks.push(s);
+            textLen+=s.length+1;
+          }
+          return;
+        }
+        if(node.nodeType!==1)return;
+        if(isHiddenSubtree(node))return;
+        if(node.shadowRoot){
+          var sr=node.shadowRoot.childNodes;
+          for(var sc=0;sc<sr.length&&textLen<maxTxt;sc++)walk(sr[sc]);
+        }
+        var children=node.childNodes;
+        for(var c=0;c<children.length&&textLen<maxTxt;c++)walk(children[c]);
+      };
+      walk(document.body);
+    }
+  }catch(e){}
+  var rawText=textChunks.join('\n').slice(0,maxTxt);
+  var safeTitle=String(document.title||'').replace(/[\r\n\x00-\x1F`<>]+/g,' ').trim().slice(0,160);
+  return JSON.stringify({
+    url:location.href,
+    title:safeTitle,
+    untrusted_web_content:true,
+    viewport:{width:window.innerWidth,height:window.innerHeight},
+    scroll:{x:Math.round(window.scrollX),y:Math.round(window.scrollY)},
+    text:rawText,
+    elements:elements
+  });
+})();
+""";
+    }
+
     internal static string BuildLocateRefJs(string refId)
     {
         var jr = JsonSerializer.Serialize(refId);
         return $$"""
 (function(){
-  var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
+  {{FindRefJsHelper}}
+  var el=findRef(document,{{jr}});
   if(!el)return JSON.stringify({error:'Element not found: '+{{jr}} });
   try{el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}catch(e){try{el.scrollIntoView();}catch(e2){ } }
   var r=el.getBoundingClientRect();
   if(r.width<=0||r.height<=0)return JSON.stringify({error:'Element not visible: '+{{jr}} });
   return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,w:r.width,h:r.height});
+})();
+""";
+    }
+
+    internal static string BuildInspectEditableRefJs(string refId)
+    {
+        var jr = JsonSerializer.Serialize(refId);
+        return $$"""
+(function(){
+  {{FindRefJsHelper}}
+  {{IsSensitiveJsHelper}}
+  var el=findRef(document,{{jr}});
+  if(!el)return JSON.stringify({error:'Element not found: '+{{jr}},notFound:true});
+  var tag=(el.tagName||'').toUpperCase();
+  var t=(el.type||'').toLowerCase();
+  var nonTextTypes={checkbox:1,radio:1,submit:1,button:1,reset:1,file:1,image:1,hidden:1,range:1,color:1};
+  var editable=(tag==='TEXTAREA')||(tag==='INPUT'&&!nonTextTypes[t])||!!el.isContentEditable;
+  if(!editable)return JSON.stringify({error:'Element is not editable: '+{{jr}},notEditable:true});
+  if(el.disabled||el.readOnly)return JSON.stringify({error:'Element is disabled or readOnly: '+{{jr}},notEditable:true});
+  try{el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}catch(e){try{el.scrollIntoView();}catch(e2){ } }
+  var r=el.getBoundingClientRect();
+  if(r.width<=0||r.height<=0)return JSON.stringify({error:'Element not visible: '+{{jr}},notEditable:true});
+  var sens=isSens(el);
+  var cur=(tag==='INPUT'||tag==='TEXTAREA')?String(el.value||''):String(el.textContent||'');
+  return JSON.stringify({
+    ok:true,
+    x:r.left+r.width/2,
+    y:r.top+r.height/2,
+    editable:true,
+    sensitive:sens,
+    value:sens?'':cur,
+    valueLength:cur.length,
+    tag:tag.toLowerCase(),
+    isContentEditable:!!el.isContentEditable
+  });
+})();
+""";
+    }
+
+    internal static string BuildVerifyEditableRefJs(string refId, string expectedText)
+    {
+        var jr = JsonSerializer.Serialize(refId);
+        var je = JsonSerializer.Serialize(expectedText);
+        return $$"""
+(function(){
+  {{FindRefJsHelper}}
+  {{IsSensitiveJsHelper}}
+  var el=findRef(document,{{jr}});
+  if(!el)return JSON.stringify({error:'Element not found: '+{{jr}} });
+  var tag=(el.tagName||'').toUpperCase();
+  var sens=isSens(el);
+  var cur=(tag==='INPUT'||tag==='TEXTAREA')?String(el.value||''):String(el.textContent||'');
+  var exp={{je}};
+  return JSON.stringify({
+    ok:true,
+    sensitive:sens,
+    value:sens?'[REDACTED_PASSWORD]':cur,
+    valueLength:cur.length,
+    exact:(cur===exp)
+  });
+})();
+""";
+    }
+
+    internal static string BuildInspectActiveEditableJs()
+    {
+        return $$"""
+(function(){
+  {{IsSensitiveJsHelper}}
+  var el=document.activeElement;
+  while(el&&el.shadowRoot&&el.shadowRoot.activeElement)el=el.shadowRoot.activeElement;
+  if(!el||el===document.body||el===document.documentElement)return JSON.stringify({editable:false});
+  var tag=(el.tagName||'').toUpperCase();
+  var t=(el.type||'').toLowerCase();
+  var nonTextTypes={checkbox:1,radio:1,submit:1,button:1,reset:1,file:1,image:1,hidden:1,range:1,color:1};
+  var editable=(tag==='TEXTAREA')||(tag==='INPUT'&&!nonTextTypes[t])||!!el.isContentEditable;
+  if(!editable||el.disabled||el.readOnly)return JSON.stringify({editable:false});
+  var sens=isSens(el);
+  var cur=(tag==='INPUT'||tag==='TEXTAREA')?String(el.value||''):String(el.textContent||'');
+  return JSON.stringify({
+    editable:true,
+    sensitive:sens,
+    value:sens?'':cur,
+    valueLength:cur.length,
+    tag:tag.toLowerCase()
+  });
+})();
+""";
+    }
+
+    internal static string BuildVerifyActiveEditableJs(string expectedText)
+    {
+        var je = JsonSerializer.Serialize(expectedText);
+        return $$"""
+(function(){
+  {{IsSensitiveJsHelper}}
+  var el=document.activeElement;
+  while(el&&el.shadowRoot&&el.shadowRoot.activeElement)el=el.shadowRoot.activeElement;
+  if(!el)return JSON.stringify({error:'No active element'});
+  var tag=(el.tagName||'').toUpperCase();
+  var sens=isSens(el);
+  var cur=(tag==='INPUT'||tag==='TEXTAREA')?String(el.value||''):String(el.textContent||'');
+  var exp={{je}};
+  return JSON.stringify({
+    ok:true,
+    sensitive:sens,
+    value:sens?'[REDACTED_PASSWORD]':cur,
+    valueLength:cur.length,
+    exact:(cur===exp)
+  });
+})();
+""";
+    }
+
+    internal static string BuildFillActiveEditableJs(string text, bool append)
+    {
+        var jt = JsonSerializer.Serialize(text);
+        var ja = append ? "true" : "false";
+        return $$"""
+(function(){
+  {{IsSensitiveJsHelper}}
+  var el=document.activeElement;
+  while(el&&el.shadowRoot&&el.shadowRoot.activeElement)el=el.shadowRoot.activeElement;
+  if(!el)return JSON.stringify({error:'No active element'});
+  var sens=isSens(el);
+  var val={{jt}};
+  if(el.tagName==='INPUT'||el.tagName==='TEXTAREA'){
+    var prev=String(el.value||'');
+    var next={{ja}}?(prev+val):val;
+    var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+    var desc=Object.getOwnPropertyDescriptor(proto,'value');
+    if(desc&&desc.set)desc.set.call(el,next);else el.value=next;
+    var tr=el._valueTracker;
+    if(tr&&typeof tr.setValue==='function'){try{tr.setValue(prev===next?'':prev);}catch(e){ } }
+    try{el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,data:val,inputType:'insertText'}));}catch(e){ }
+    try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));}catch(e){el.dispatchEvent(new Event('input',{bubbles:true}));}
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+    return JSON.stringify({ok:true,len:next.length,sensitive:sens});
+  }
+  if(el.isContentEditable){
+    var nextCe={{ja}}?((el.textContent||'')+val):val;
+    el.textContent=nextCe;
+    try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));}catch(e){el.dispatchEvent(new Event('input',{bubbles:true}));}
+    return JSON.stringify({ok:true,len:nextCe.length,sensitive:false});
+  }
+  return JSON.stringify({error:'Active element is not editable'});
 })();
 """;
     }
@@ -1260,11 +2388,11 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         var ja = JsonSerializer.Serialize(attr);
         return $$"""
 (function(){
-  var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
+  {{FindRefJsHelper}}
+  {{IsSensitiveJsHelper}}
+  var el=findRef(document,{{jr}});
   if(!el)return JSON.stringify({error:'Element not found: '+{{jr}} });
-  var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
-  var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
-  var isPwd=(el.type||'').toLowerCase()==='password'||ac.indexOf('password')>=0||ac.indexOf('cc-')>=0||(/passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT');
+  var isPwd=isSens(el);
   var m={{jm}};
   var out=null;
   if(m==='html')out=isPwd?'[REDACTED_PASSWORD]':(el.outerHTML||'').slice(0,4000);
@@ -1282,7 +2410,8 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         var jr = JsonSerializer.Serialize(refId);
         return $$"""
 (function(){
-  var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
+  {{FindRefJsHelper}}
+  var el=findRef(document,{{jr}});
   if(!el)return JSON.stringify({error:'Element not found: '+{{jr}} });
   try{el.scrollIntoView({block:'center',behavior:'instant'});}catch(e){}
   el.focus();
@@ -1298,27 +2427,31 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         var ja = append ? "true" : "false";
         return $$"""
 (function(){
-  var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
+  {{FindRefJsHelper}}
+  {{IsSensitiveJsHelper}}
+  var el=findRef(document,{{jr}});
   if(!el)return JSON.stringify({error:'Element not found: '+{{jr}} });
-  var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
-  var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
-  var isSens=(el.type||'').toLowerCase()==='password'||ac.indexOf('password')>=0||ac.indexOf('cc-')>=0||(/passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT');
+  var sens=isSens(el);
   try{el.scrollIntoView({block:'center',behavior:'instant'});}catch(e){}
   el.focus();
   var val={{jt}};
   if(el.tagName==='INPUT'||el.tagName==='TEXTAREA'){
-    var next={{ja}}?(String(el.value||'')+val):val;
+    var prev=String(el.value||'');
+    var next={{ja}}?(prev+val):val;
     var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
     var desc=Object.getOwnPropertyDescriptor(proto,'value');
     if(desc&&desc.set)desc.set.call(el,next);else el.value=next;
-    el.dispatchEvent(new Event('input',{bubbles:true}));
+    var tr=el._valueTracker;
+    if(tr&&typeof tr.setValue==='function'){try{tr.setValue(prev===next?'':prev);}catch(e){ } }
+    try{el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,data:val,inputType:'insertText'}));}catch(e){ }
+    try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));}catch(e){el.dispatchEvent(new Event('input',{bubbles:true}));}
     el.dispatchEvent(new Event('change',{bubbles:true}));
-    return JSON.stringify({ok:true,ref:{{jr}},len:next.length,sensitive:isSens});
+    return JSON.stringify({ok:true,ref:{{jr}},len:next.length,sensitive:sens});
   }
   if(el.isContentEditable){
     var nextCe={{ja}}?((el.textContent||'')+val):val;
     el.textContent=nextCe;
-    el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));
+    try{el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));}catch(e){el.dispatchEvent(new Event('input',{bubbles:true}));}
     return JSON.stringify({ok:true,ref:{{jr}},len:nextCe.length,sensitive:false});
   }
   return JSON.stringify({error:'Element is not editable: '+{{jr}} });
@@ -1332,7 +2465,8 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         var jv = JsonSerializer.Serialize(value);
         return $$"""
 (function(){
-  var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
+  {{FindRefJsHelper}}
+  var el=findRef(document,{{jr}});
   if(!el||el.tagName!=='SELECT')return JSON.stringify({error:'Select element not found: '+{{jr}} });
   var want={{jv}};
   var found=false;
@@ -1354,7 +2488,8 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         var jc = checkedVal ? "true" : "false";
         return $$"""
 (function(){
-  var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
+  {{FindRefJsHelper}}
+  var el=findRef(document,{{jr}});
   if(!el)return JSON.stringify({error:'Element not found: '+{{jr}} });
   if(el.tagName==='INPUT'&&(el.type==='checkbox'||el.type==='radio')){
     if(!!el.checked!=={{jc}})el.click();
@@ -1378,7 +2513,8 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         var je = JsonSerializer.Serialize(edge);
         return $$"""
 (function(){
-  var el={{jr}}?document.querySelector('[data-muse-ref="'+{{jr}}+'"]'):null;
+  {{FindRefJsHelper}}
+  var el={{jr}}?findRef(document,{{jr}}):null;
   var e={{je}},d={{jd}},px={{pixels}};
   if(el&&el.scrollHeight>el.clientHeight){
     if(e==='top')el.scrollTop=0;
@@ -1462,6 +2598,9 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     if(n.hasAttribute('hidden')||n.getAttribute('aria-hidden')==='true'||isSens(n))return;
     var st=window.getComputedStyle(n);
     if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity||'1')<0.05)return;
+    if(n.shadowRoot){
+      for(var sc=0;sc<n.shadowRoot.childNodes.length&&len<24000;sc++)walk(n.shadowRoot.childNodes[sc]);
+    }
     for(var c=0;c<n.childNodes.length&&len<24000;c++)walk(n.childNodes[c]);
   }
   if(document.body)walk(document.body);
@@ -1537,11 +2676,13 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
         var jv = JsonSerializer.Serialize(expectedVal);
         return $$"""
 (function(){
+  {{FindRefJsHelper}}
+  {{IsSensitiveJsHelper}}
   var bodyTxt=(document.body&&(document.body.innerText||document.body.textContent))||'';
   if({{jt}}&&bodyTxt.indexOf({{jt}})<0)return false;
   if({{ja}}&&bodyTxt.indexOf({{ja}})>=0)return false;
   if({{jr}}){
-    var el=document.querySelector('[data-muse-ref="'+{{jr}}+'"]');
+    var el=findRef(document,{{jr}});
     var st={{js}};
     if(st==='hidden')return !el||el.offsetParent===null;
     if(!el)return false;
@@ -1551,10 +2692,7 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     if(st==='checked')return !!el.checked;
     if(st==='unchecked')return !el.checked;
     if(st==='value'){
-      var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
-      var nm=((el.name||'')+' '+(el.id||'')).toLowerCase();
-      var isPwd=(el.type||'').toLowerCase()==='password'||ac.indexOf('password')>=0||ac.indexOf('cc-')>=0||(/passw|passwd|cvv|cvc|card.?num|security.?code/.test(nm)&&el.tagName==='INPUT');
-      if(isPwd)return false;
+      if(isSens(el))return false;
       return String(el.value||'')==={{jv}};
     }
   }

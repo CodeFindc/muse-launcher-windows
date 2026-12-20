@@ -277,8 +277,9 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
         if (IsDisposed || SessionEpoch != myEpoch || ConnectedAccountId != myAcctId || CurrentPort != myPort)
             return Array.Empty<CdpTabTarget>();
 
-        // 清理已关闭标签页的孤立授权 ID
+        // 清理已关闭标签页的孤立授权 ID 与失效任务目标
         var liveIds = new HashSet<string>(tabs.Select(t => t.Id), StringComparer.Ordinal);
+        EndpointEngine.PruneClosedTabs(liveIds);
         var prunedAny = false;
         foreach (var authId in Cdp.GetAuthorizedTabIds())
         {
@@ -349,6 +350,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
             try { await LocalBrowserCatalog.ActivateTabAsync(myPort, tab.Id, ct).ConfigureAwait(false); }
             catch { }
         }
+        EndpointEngine.QueueUserSharedTab(tab.Id);
 
         lock (stateLock)
             lastStatusMessage = $"已共享标签：{LocalBrowserAgentProtocol.SanitizeUntrustedSingleLine(tab.Title, 60)}";
@@ -373,6 +375,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
         }
 
         Cdp.RevokeTab(tabId);
+        EndpointEngine.RemoveUserSharedTab(tabId);
         if (string.Equals(Cdp.ActiveTabId, tabId, StringComparison.Ordinal))
         {
             var remainingIds = new HashSet<string>(Cdp.GetAuthorizedTabIds(), StringComparer.Ordinal);
@@ -421,10 +424,12 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
             if (tab == null || LocalBrowserAgentProtocol.ValidateNavigationUrl(tab.Url) == null)
                 return false;
             Cdp.AuthorizeTab(tabId);
+            EndpointEngine.QueueUserSharedTab(tabId);
         }
         else
         {
             Cdp.RevokeTab(tabId);
+            EndpointEngine.RemoveUserSharedTab(tabId);
         }
         NotifyTabsChanged();
         NotifyStateChanged();
@@ -464,12 +469,26 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
         if (string.Equals(Cdp.ActiveTabId, tabId, StringComparison.Ordinal))
             await Cdp.DisconnectWebSocketAsync().ConfigureAwait(false);
         Cdp.RevokeTab(tabId);
+        EndpointEngine.RemoveUserSharedTab(tabId);
         await LocalBrowserCatalog.CloseTabAsync(myPort, tabId, ct).ConfigureAwait(false);
         if (SessionEpoch == myEpoch && ConnectedAccountId == accountId)
         {
             await RefreshTabsAsync(accountId, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, myEpoch, ct).ConfigureAwait(false);
             TriggerSharedCapabilitiesSync(accountId);
         }
+    }
+
+    /// <summary>在外部浏览器中直接切到并显示指定标签页。</summary>
+    public async Task<bool> FocusTabInBrowserAsync(long accountId, string tabId, CancellationToken ct = default)
+    {
+        if (IsDisposed || string.IsNullOrWhiteSpace(tabId)) return false;
+        int myPort;
+        lock (stateLock)
+        {
+            if (connectedAccountId != accountId || currentPort <= 0) return false;
+            myPort = currentPort;
+        }
+        return await LocalBrowserCatalog.ActivateTabAsync(myPort, tabId, ct).ConfigureAwait(false);
     }
 
     /// <summary>切号、账号失效或用户显式断开时，彻底清空当前账号的浏览器绑定与共享标签并同步断开 browser.endpoint.v1 节点。</summary>
@@ -511,6 +530,8 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
         var tabs = await LocalBrowserCatalog.ListPageTabsAsync(port, ct).ConfigureAwait(false);
         if (!IsDisposed && CurrentPort == port)
         {
+            var liveIds = new HashSet<string>(tabs.Select(t => t.Id), StringComparer.Ordinal);
+            EndpointEngine.PruneClosedTabs(liveIds);
             lock (stateLock)
             {
                 currentTabs.Clear();
@@ -561,8 +582,16 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
             await Cdp.DisconnectWebSocketAsync().ConfigureAwait(false);
         Cdp.RevokeTab(cdpTabId);
         var closed = await LocalBrowserCatalog.CloseTabAsync(port, cdpTabId, ct).ConfigureAwait(false);
+        EndpointEngine.RemoveUserSharedTab(cdpTabId);
         NotifyTabsChanged();
         return closed;
+    }
+
+    async Task IBrowserEndpointHost.ActivateTabAsync(string cdpTabId, CancellationToken ct)
+    {
+        var port = CurrentPort;
+        if (IsDisposed || port <= 0 || string.IsNullOrWhiteSpace(cdpTabId)) return;
+        try { await LocalBrowserCatalog.ActivateTabAsync(port, cdpTabId, ct).ConfigureAwait(false); } catch { }
     }
 
     async Task IBrowserEndpointHost.EnsureTabAttachedAsync(string cdpTabId, bool autoAuthorize, CancellationToken ct)
@@ -649,6 +678,33 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
     Task<string> IBrowserEndpointHost.EvaluateJsonAsync(string expression, CancellationToken ct)
         => Cdp.EvaluateJsonInternalAsync(expression, ct);
 
+    Task<string> IBrowserEndpointHost.EvaluateForRefAsync(string refId, string expression, CancellationToken ct)
+        => Cdp.EvaluateForRefInternalAsync(refId, expression, ct);
+
+    Task<string> IBrowserEndpointHost.ObserveMultiFrameJsonAsync(CancellationToken ct)
+        => Cdp.ObservePageMultiFrameInternalAsync(ct);
+
+    async Task<(double X, double Y)?> IBrowserEndpointHost.LocateRefCenterAsync(string refId, CancellationToken ct)
+        => await Cdp.LocateElementCenterInternalAsync(refId, ct).ConfigureAwait(false);
+
+    async Task<LocalBrowserCdpSession.CdpFillOutcome?> IBrowserEndpointHost.FillRefAsync(string refId, string text, bool append, CancellationToken ct)
+        => await Cdp.FillElementInternalAsync(refId, text, append, ct).ConfigureAwait(false);
+
+    async Task<LocalBrowserCdpSession.CdpFillOutcome?> IBrowserEndpointHost.FillAtAsync(double x, double y, string text, bool append, CancellationToken ct)
+        => await Cdp.FillAtPointInternalAsync(x, y, text, append, ct).ConfigureAwait(false);
+
+    async Task<string?> IBrowserEndpointHost.ReadPageMultiFrameAsync(string readKind, CancellationToken ct)
+        => await Cdp.ReadPageMultiFrameInternalAsync(readKind, ct).ConfigureAwait(false);
+
+    async Task<bool?> IBrowserEndpointHost.CheckWaitConditionMultiFrameAsync(
+        string waitText,
+        string absentText,
+        string refId,
+        string state,
+        string expectedVal,
+        CancellationToken ct)
+        => await Cdp.CheckWaitConditionMultiFrameInternalAsync(waitText, absentText, refId, state, expectedVal, ct).ConfigureAwait(false);
+
     Task<JsonElement> IBrowserEndpointHost.SendCdpAsync(string method, object? parameters, CancellationToken ct)
         => Cdp.SendCdpAsync(method, parameters, ct);
 
@@ -671,7 +727,29 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
     }
 
     void IBrowserEndpointHost.UpdateActiveTabMetadata(string? url, string? title)
-        => Cdp.UpdateActiveMetaFromEndpoint(url, title);
+    {
+        Cdp.UpdateActiveMetaFromEndpoint(url, title);
+        var activeId = Cdp.ActiveTabId;
+        if (string.IsNullOrEmpty(activeId)) return;
+        var changed = false;
+        lock (stateLock)
+        {
+            for (var i = 0; i < currentTabs.Count; i++)
+            {
+                if (!string.Equals(currentTabs[i].Id, activeId, StringComparison.Ordinal)) continue;
+                var cur = currentTabs[i];
+                var nextUrl = string.IsNullOrWhiteSpace(url) ? cur.Url : url.Trim();
+                var nextTitle = title == null ? cur.Title : LocalBrowserAgentProtocol.SanitizeUntrustedSingleLine(title, 160);
+                if (!string.Equals(cur.Url, nextUrl, StringComparison.Ordinal) || !string.Equals(cur.Title, nextTitle, StringComparison.Ordinal))
+                {
+                    currentTabs[i] = cur with { Url = nextUrl, Title = nextTitle };
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if (changed) NotifyTabsChanged();
+    }
 
     void IBrowserEndpointHost.LogActivity(string command, string target, bool ok, string detail)
         => Cdp.LogExternalActivity(command, target, ok, detail);

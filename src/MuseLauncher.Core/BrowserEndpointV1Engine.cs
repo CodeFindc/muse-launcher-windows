@@ -23,6 +23,7 @@ public interface IBrowserEndpointHost
     string? GetPreferredSharedTabId();
     Task<CdpTabTarget?> CreateBlankTabAsync(bool background, CancellationToken ct);
     Task<bool> CloseTabAsync(string cdpTabId, CancellationToken ct);
+    Task ActivateTabAsync(string cdpTabId, CancellationToken ct) => Task.CompletedTask;
     Task EnsureTabAttachedAsync(string cdpTabId, bool autoAuthorize, CancellationToken ct);
     Task<bool> RequestApprovalIfNeededAsync(
         string commandName,
@@ -32,6 +33,20 @@ public interface IBrowserEndpointHost
         CancellationToken ct);
 
     Task<string> EvaluateJsonAsync(string expression, CancellationToken ct);
+    Task<string> EvaluateForRefAsync(string refId, string expression, CancellationToken ct)
+        => EvaluateJsonAsync(expression, ct);
+    Task<string> ObserveMultiFrameJsonAsync(CancellationToken ct)
+        => EvaluateJsonAsync(LocalBrowserCdpSession.ObserveDomScript, ct);
+    Task<(double X, double Y)?> LocateRefCenterAsync(string refId, CancellationToken ct)
+        => Task.FromResult<(double X, double Y)?>(null);
+    Task<LocalBrowserCdpSession.CdpFillOutcome?> FillRefAsync(string refId, string text, bool append, CancellationToken ct)
+        => Task.FromResult<LocalBrowserCdpSession.CdpFillOutcome?>(null);
+    Task<LocalBrowserCdpSession.CdpFillOutcome?> FillAtAsync(double x, double y, string text, bool append, CancellationToken ct)
+        => Task.FromResult<LocalBrowserCdpSession.CdpFillOutcome?>(null);
+    Task<string?> ReadPageMultiFrameAsync(string readKind, CancellationToken ct)
+        => Task.FromResult<string?>(null);
+    Task<bool?> CheckWaitConditionMultiFrameAsync(string waitText, string absentText, string refId, string state, string expectedVal, CancellationToken ct)
+        => Task.FromResult<bool?>(null);
     Task<JsonElement> SendCdpAsync(string method, object? parameters, CancellationToken ct);
     Task DispatchKeyChordAsync(string chord, CancellationToken ct);
     Task WaitForDocumentReadyAsync(CancellationToken ct, int timeoutMs = 6000);
@@ -134,6 +149,7 @@ public sealed class BrowserEndpointV1Engine
     private readonly Dictionary<int, TargetRecord> targetsByNumId = new();
     private readonly Dictionary<string, TargetRecord> targetsByPageRef = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TabGrantEntry> tabGrants = new(StringComparer.Ordinal);
+    private readonly List<string> pendingUserSharedTabs = new();
     private readonly Dictionary<string, JsonObject> mutationCache = new(StringComparer.Ordinal);
     private readonly Queue<string> mutationCacheOrder = new();
     private readonly Dictionary<string, JsonObject> closeReceiptCache = new(StringComparer.Ordinal);
@@ -192,11 +208,60 @@ public sealed class BrowserEndpointV1Engine
             targetsByNumId.Clear();
             targetsByPageRef.Clear();
             tabGrants.Clear();
+            pendingUserSharedTabs.Clear();
             mutationCache.Clear();
             mutationCacheOrder.Clear();
             closeReceiptCache.Clear();
             blockedPolicyHosts.Clear();
             blockedPolicyExemptHosts.Clear();
+        }
+    }
+
+    /// <summary>标记用户刚主动共享的标签页（即使当前任务已有其他目标，下次 create_target 仍优先直接接管查看该共享标签）。</summary>
+    public void QueueUserSharedTab(string cdpTabId)
+    {
+        if (string.IsNullOrWhiteSpace(cdpTabId)) return;
+        var id = cdpTabId.Trim();
+        lock (stateLock)
+        {
+            pendingUserSharedTabs.RemoveAll(x => string.Equals(x, id, StringComparison.Ordinal));
+            pendingUserSharedTabs.Insert(0, id);
+            if (pendingUserSharedTabs.Count > 16)
+                pendingUserSharedTabs.RemoveRange(16, pendingUserSharedTabs.Count - 16);
+        }
+    }
+
+    /// <summary>用户取消共享或关闭标签时移除其待接管排队。</summary>
+    public void RemoveUserSharedTab(string cdpTabId)
+    {
+        if (string.IsNullOrWhiteSpace(cdpTabId)) return;
+        var id = cdpTabId.Trim();
+        lock (stateLock)
+        {
+            pendingUserSharedTabs.RemoveAll(x => string.Equals(x, id, StringComparison.Ordinal));
+        }
+    }
+
+    /// <summary>同步已在 Chrome 中被手动关闭的标签页，避免 inventory / list_targets 返回失效标签。</summary>
+    public void PruneClosedTabs(IReadOnlyCollection<string> liveTabIds)
+    {
+        if (liveTabIds == null) return;
+        lock (stateLock)
+        {
+            pendingUserSharedTabs.RemoveAll(id => !liveTabIds.Contains(id));
+            var deadNums = targetsByNumId.Values
+                .Where(tr => !tr.Closed && !liveTabIds.Contains(tr.CdpTabId))
+                .Select(tr => tr.NumericId)
+                .ToList();
+            foreach (var num in deadNums)
+            {
+                if (!targetsByNumId.TryGetValue(num, out var tr)) continue;
+                tr.Closed = true;
+                targetsByNumId.Remove(num);
+                targetsByPageRef.Remove(tr.PageReference);
+                if (tasksByBindingId.TryGetValue(tr.BindingId, out var t))
+                    t.TargetNumIds.Remove(num);
+            }
         }
     }
 
@@ -662,45 +727,63 @@ public sealed class BrowserEndpointV1Engine
             chosenCdpTabId = RedeemTabGrant(tabClaimCode);
             if (string.IsNullOrEmpty(chosenCdpTabId))
                 throw new EndpointFailureException("tab_unavailable");
+            RemoveUserSharedTab(chosenCdpTabId);
             wasSharedByUser = true;
         }
-        else if (currentTargetCount == 0)
+        else
         {
-            // 无认领码时（用户在主聊天/旁聊直接发消息让 Muse 看当前共享的标签）：
-            // 若用户已显式共享了至少一个尚未被其他活跃任务占用的标签，优先直接接管该共享标签，免开空白页！
-            var liveTabs = await host.ListLiveTabsAsync(ct).ConfigureAwait(false);
-            var liveById = liveTabs.ToDictionary(x => x.Id, StringComparer.Ordinal);
-            var preferred = host.GetPreferredSharedTabId();
-            var sharedIds = host.GetSharedTabIds();
-            var candidates = new List<string>();
-            if (!string.IsNullOrWhiteSpace(preferred)) candidates.Add(preferred);
-            foreach (var sid in sharedIds)
+            // 无认领码时：
+            // 1. 若用户刚刚主动点击了「🔗 共享此标签 / 📎 发给当前对话」排队，即使当前任务已有其他目标（currentTargetCount > 0），也优先直接接管该新共享标签！
+            // 2. 否则仅在任务首个目标（currentTargetCount == 0）时，接管已有授权但尚未被其他任务占用的共享标签，免开多余空白页。
+            List<string> explicitQueued;
+            lock (stateLock)
+                explicitQueued = pendingUserSharedTabs.ToList();
+
+            var candidates = new List<string>(explicitQueued);
+            if (currentTargetCount == 0)
             {
-                if (!candidates.Contains(sid, StringComparer.Ordinal))
-                    candidates.Add(sid);
+                var preferred = host.GetPreferredSharedTabId();
+                var sharedIds = host.GetSharedTabIds();
+                if (!string.IsNullOrWhiteSpace(preferred) && !candidates.Contains(preferred, StringComparer.Ordinal))
+                    candidates.Add(preferred);
+                foreach (var sid in sharedIds)
+                {
+                    if (!candidates.Contains(sid, StringComparer.Ordinal))
+                        candidates.Add(sid);
+                }
             }
 
-            foreach (var cand in candidates)
+            if (candidates.Count > 0)
             {
-                if (!liveById.TryGetValue(cand, out var liveTab)) continue;
-                var urlSafe = string.Equals(liveTab.Url?.Trim(), "about:blank", StringComparison.OrdinalIgnoreCase)
-                    || await LocalBrowserAgentProtocol.ValidateNavigationUrlSafeAsync(liveTab.Url, ct).ConfigureAwait(false) != null;
-                if (!urlSafe) continue;
+                var liveTabs = await host.ListLiveTabsAsync(ct).ConfigureAwait(false);
+                var liveById = liveTabs.ToDictionary(x => x.Id, StringComparer.Ordinal);
+                foreach (var cand in candidates)
+                {
+                    if (!liveById.TryGetValue(cand, out var liveTab))
+                    {
+                        RemoveUserSharedTab(cand);
+                        continue;
+                    }
+                    var urlSafe = string.Equals(liveTab.Url?.Trim(), "about:blank", StringComparison.OrdinalIgnoreCase)
+                        || await ValidateAllowedNavigationUrlAsync(liveTab.Url ?? "", ct).ConfigureAwait(false) != null;
+                    if (!urlSafe) continue;
 
-                bool alreadyOwned;
-                lock (stateLock)
-                {
-                    alreadyOwned = cdpIdToNumId.TryGetValue(cand, out var numId)
-                        && targetsByNumId.TryGetValue(numId, out var existingTarget)
-                        && !existingTarget.Closed
-                        && tasksByBindingId.TryGetValue(existingTarget.BindingId, out var ownerTask)
-                        && !ownerTask.Retired;
-                }
-                if (!alreadyOwned)
-                {
-                    chosenCdpTabId = cand;
-                    wasSharedByUser = true;
-                    break;
+                    bool alreadyOwned;
+                    lock (stateLock)
+                    {
+                        alreadyOwned = cdpIdToNumId.TryGetValue(cand, out var numId)
+                            && targetsByNumId.TryGetValue(numId, out var existingTarget)
+                            && !existingTarget.Closed
+                            && tasksByBindingId.TryGetValue(existingTarget.BindingId, out var ownerTask)
+                            && !ownerTask.Retired;
+                    }
+                    if (!alreadyOwned)
+                    {
+                        chosenCdpTabId = cand;
+                        wasSharedByUser = true;
+                        RemoveUserSharedTab(cand);
+                        break;
+                    }
                 }
             }
         }
@@ -718,6 +801,10 @@ public sealed class BrowserEndpointV1Engine
             chosenCdpTabId = created.Id;
             wasSharedByUser = false;
             createdNewBlank = true;
+        }
+        else if (!background)
+        {
+            try { await host.ActivateTabAsync(chosenCdpTabId, ct).ConfigureAwait(false); } catch { }
         }
 
         await cdpExecGate.WaitAsync(ct).ConfigureAwait(false);
@@ -1603,7 +1690,7 @@ public sealed class BrowserEndpointV1Engine
                 {
                     var refId = ExtractNormalizedElementRef(cmd);
                     await host.EnsureCurrentPageUrlSafeAsync(allowAboutBlank: false, ct).ConfigureAwait(false);
-                    var resJson = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildFocusRefJs(refId), ct).ConfigureAwait(false);
+                    var resJson = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildFocusRefJs(refId), ct).ConfigureAwait(false);
                     CheckJsErrorOrStaleRef(resJson);
                     var (meta, docKey) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     var receipt = new JsonObject
@@ -1621,21 +1708,61 @@ public sealed class BrowserEndpointV1Engine
                     await host.EnsureCurrentPageUrlSafeAsync(allowAboutBlank: false, ct).ConfigureAwait(false);
                     var text = cmd.ContainsKey("text") ? GetStr(cmd, "text") : GetStr(cmd, "value");
                     var append = string.Equals(GetStr(cmd, "mode"), "append", StringComparison.OrdinalIgnoreCase);
-                    var shouldSubmit = cmd["submit"] is JsonObject || (cmd["submit"] is JsonValue sbv && sbv.TryGetValue<bool>(out var sb) && sb);
+                    var submitObj = cmd["submit"] as JsonObject;
+                    var shouldSubmit = submitObj != null || (cmd["submit"] is JsonValue sbv && sbv.TryGetValue<bool>(out var sb) && sb);
 
                     var beforeDoc = target.LastDocumentKey;
                     var sw = Stopwatch.StartNew();
-                    var fillJson = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildFillRefJs(refId, text, append), ct).ConfigureAwait(false);
-                    CheckJsErrorOrStaleRef(fillJson);
-                    var fillSensitive = IsJsResultSensitive(fillJson);
+                    bool fillSensitive;
+                    string verification;
+                    string observedValue;
+
+                    var cdpFill = await host.FillRefAsync(refId, text, append, ct).ConfigureAwait(false);
+                    if (cdpFill != null)
+                    {
+                        if (!cdpFill.Ok)
+                        {
+                            if (cdpFill.StaleRef)
+                                throw new StaleElementRefException(cdpFill.Error ?? $"Element not found: {refId}");
+                            return new CommandExecOutcome(
+                                false, "notStarted", null, target.LastDocumentKey, null,
+                                FailureCode: cdpFill.NotActionable ? "notActionable" : "unavailable",
+                                AuditDetail: cdpFill.Error ?? refId);
+                        }
+                        fillSensitive = cdpFill.Sensitive;
+                        verification = cdpFill.Verification;
+                        observedValue = cdpFill.ObservedValue;
+                    }
+                    else
+                    {
+                        var fillJson = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildFillRefJs(refId, text, append), ct).ConfigureAwait(false);
+                        CheckJsErrorOrStaleRef(fillJson);
+                        fillSensitive = IsJsResultSensitive(fillJson);
+                        verification = "exact";
+                        observedValue = fillSensitive ? "[REDACTED_PASSWORD]" : text;
+                    }
 
                     var submitState = "notRequested";
                     if (shouldSubmit)
                     {
-                        await host.DispatchKeyChordAsync("Enter", ct).ConfigureAwait(false);
-                        await Task.Delay(350, ct).ConfigureAwait(false);
-                        await host.WaitForDocumentReadyAsync(ct, timeoutMs: 4000).ConfigureAwait(false);
-                        submitState = "acknowledged";
+                        if (string.Equals(verification, "mismatch", StringComparison.Ordinal))
+                        {
+                            submitState = "suppressedByMismatch";
+                        }
+                        else
+                        {
+                            var submitChords = submitObj != null && submitObj["keys"] is JsonArray skArr && skArr.Count > 0
+                                ? ExtractPressChords(submitObj)
+                                : new List<string> { "Enter" };
+                            foreach (var sc in submitChords)
+                            {
+                                await host.DispatchKeyChordAsync(sc, ct).ConfigureAwait(false);
+                                await Task.Delay(40, ct).ConfigureAwait(false);
+                            }
+                            await Task.Delay(350, ct).ConfigureAwait(false);
+                            await host.WaitForDocumentReadyAsync(ct, timeoutMs: 4000).ConfigureAwait(false);
+                            submitState = "acknowledged";
+                        }
                     }
                     var (meta, afterDoc) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     sw.Stop();
@@ -1644,13 +1771,13 @@ public sealed class BrowserEndpointV1Engine
                     {
                         ["kind"] = "fill",
                         ["resolution"] = "unchanged",
-                        ["verification"] = "exact",
-                        ["observedValue"] = fillSensitive ? "[REDACTED_PASSWORD]" : text,
+                        ["verification"] = verification,
+                        ["observedValue"] = fillSensitive ? "[REDACTED_PASSWORD]" : observedValue,
                         ["submit"] = submitState,
                         ["transition"] = BuildTransition(trKind, beforeDoc, afterDoc, (int)sw.ElapsedMilliseconds, beforeDoc != afterDoc),
                         ["diagnostics"] = null,
                     };
-                    return new CommandExecOutcome(true, "completed", receipt, afterDoc, meta, AuditDetail: $"{refId} len={text.Length}");
+                    return new CommandExecOutcome(true, "completed", receipt, afterDoc, meta, AuditDetail: $"{refId} len={text.Length} verify={verification}");
                 }
 
                 case "fillAt":
@@ -1661,22 +1788,48 @@ public sealed class BrowserEndpointV1Engine
                     var append = string.Equals(GetStr(cmd, "mode"), "append", StringComparison.OrdinalIgnoreCase);
                     var beforeDoc = target.LastDocumentKey;
                     var sw = Stopwatch.StartNew();
-                    var resJson = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildFillAtJs(x, y, text, append), ct).ConfigureAwait(false);
-                    CheckJsErrorOrStaleRef(resJson);
-                    var fillAtSensitive = IsJsResultSensitive(resJson);
+
+                    bool fillAtSensitive;
+                    string verification;
+                    string observedValue;
+
+                    var cdpFillAt = await host.FillAtAsync(x, y, text, append, ct).ConfigureAwait(false);
+                    if (cdpFillAt != null)
+                    {
+                        if (!cdpFillAt.Ok)
+                        {
+                            return new CommandExecOutcome(
+                                false, "notStarted", null, target.LastDocumentKey, null,
+                                FailureCode: cdpFillAt.NotActionable ? "notActionable" : "unavailable",
+                                AuditDetail: cdpFillAt.Error ?? $"({x:0},{y:0})");
+                        }
+                        fillAtSensitive = cdpFillAt.Sensitive;
+                        verification = cdpFillAt.Verification;
+                        observedValue = cdpFillAt.ObservedValue;
+                    }
+                    else
+                    {
+                        var resJson = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildFillAtJs(x, y, text, append), ct).ConfigureAwait(false);
+                        CheckJsErrorOrStaleRef(resJson);
+                        fillAtSensitive = IsJsResultSensitive(resJson);
+                        verification = "exact";
+                        observedValue = fillAtSensitive ? "[REDACTED_PASSWORD]" : text;
+                    }
+
                     var (meta, afterDoc) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     sw.Stop();
+                    var trKind = beforeDoc != afterDoc ? "navigation" : "noNavigation";
                     var receipt = new JsonObject
                     {
                         ["kind"] = "fill",
                         ["resolution"] = "unchanged",
-                        ["verification"] = "exact",
-                        ["observedValue"] = fillAtSensitive ? "[REDACTED_PASSWORD]" : text,
+                        ["verification"] = verification,
+                        ["observedValue"] = fillAtSensitive ? "[REDACTED_PASSWORD]" : observedValue,
                         ["submit"] = "notRequested",
-                        ["transition"] = BuildTransition("noNavigation", beforeDoc, afterDoc, (int)sw.ElapsedMilliseconds, false),
+                        ["transition"] = BuildTransition(trKind, beforeDoc, afterDoc, (int)sw.ElapsedMilliseconds, beforeDoc != afterDoc),
                         ["diagnostics"] = null,
                     };
-                    return new CommandExecOutcome(true, "completed", receipt, afterDoc, meta, AuditDetail: $"({x:0},{y:0}) len={text.Length}");
+                    return new CommandExecOutcome(true, "completed", receipt, afterDoc, meta, AuditDetail: $"({x:0},{y:0}) len={text.Length} verify={verification}");
                 }
 
                 case "select":
@@ -1684,7 +1837,7 @@ public sealed class BrowserEndpointV1Engine
                     var refId = ExtractNormalizedElementRef(cmd);
                     await host.EnsureCurrentPageUrlSafeAsync(allowAboutBlank: false, ct).ConfigureAwait(false);
                     var value = cmd.ContainsKey("value") ? GetStr(cmd, "value") : GetStr(cmd, "option");
-                    var resJson = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildSelectRefJs(refId, value), ct).ConfigureAwait(false);
+                    var resJson = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildSelectRefJs(refId, value), ct).ConfigureAwait(false);
                     CheckJsErrorOrStaleRef(resJson);
                     var (meta, docKey) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     var receipt = new JsonObject
@@ -1704,7 +1857,7 @@ public sealed class BrowserEndpointV1Engine
                     var refId = ExtractNormalizedElementRef(cmd);
                     await host.EnsureCurrentPageUrlSafeAsync(allowAboutBlank: false, ct).ConfigureAwait(false);
                     var want = cmd["checked"] is JsonValue cv && cv.TryGetValue<bool>(out var b) && b;
-                    var resJson = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildCheckRefJs(refId, want), ct).ConfigureAwait(false);
+                    var resJson = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildCheckRefJs(refId, want), ct).ConfigureAwait(false);
                     CheckJsErrorOrStaleRef(resJson);
                     var (meta, docKey) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     var receipt = new JsonObject
@@ -1723,7 +1876,7 @@ public sealed class BrowserEndpointV1Engine
                     if (cmd["target"] is JsonObject targetObj && string.Equals(GetStr(targetObj, "kind"), "element", StringComparison.Ordinal))
                     {
                         var refId = ExtractNormalizedElementRef(targetObj);
-                        var focusRes = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildFocusRefJs(refId), ct).ConfigureAwait(false);
+                        var focusRes = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildFocusRefJs(refId), ct).ConfigureAwait(false);
                         CheckJsErrorOrStaleRef(focusRes);
                     }
                     var beforeDoc = target.LastDocumentKey;
@@ -1756,7 +1909,7 @@ public sealed class BrowserEndpointV1Engine
                     if (string.Equals(opKind, "reveal", StringComparison.Ordinal))
                     {
                         var refId = ExtractNormalizedElementRef(op);
-                        var resJson = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildLocateRefJs(refId), ct).ConfigureAwait(false);
+                        var resJson = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildLocateRefJs(refId), ct).ConfigureAwait(false);
                         CheckJsErrorOrStaleRef(resJson);
                     }
                     else if (string.Equals(opKind, "pageToEdge", StringComparison.Ordinal))
@@ -1772,7 +1925,10 @@ public sealed class BrowserEndpointV1Engine
                         var dir = GetStr(op, "direction").ToLowerInvariant();
                         if (string.IsNullOrEmpty(dir)) dir = "down";
                         var pixels = Math.Clamp(GetSignedInt(op, "pixels", 600), 50, 8000);
-                        await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildScrollJs(refId, dir, pixels, ""), ct).ConfigureAwait(false);
+                        if (!string.IsNullOrEmpty(refId))
+                            await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildScrollJs(refId, dir, pixels, ""), ct).ConfigureAwait(false);
+                        else
+                            await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildScrollJs("", dir, pixels, ""), ct).ConfigureAwait(false);
                     }
                     await Task.Delay(120, ct).ConfigureAwait(false);
                     var (meta, docKey) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
@@ -1847,9 +2003,19 @@ public sealed class BrowserEndpointV1Engine
                         {
                             ct.ThrowIfCancellationRequested();
                             await host.EnsureCurrentPageUrlSafeAsync(allowAboutBlank: true, ct).ConfigureAwait(false);
-                            var res = await host.EvaluateJsonAsync(
-                                LocalBrowserCdpSession.BuildWaitCheckJs(waitText, absentText, refId, stateStr, expectedVal), ct).ConfigureAwait(false);
-                            if (string.Equals(res, "true", StringComparison.OrdinalIgnoreCase))
+                            var multiMatched = await host.CheckWaitConditionMultiFrameAsync(waitText, absentText, refId, stateStr, expectedVal, ct).ConfigureAwait(false);
+                            bool isMatched;
+                            if (multiMatched.HasValue)
+                            {
+                                isMatched = multiMatched.Value;
+                            }
+                            else
+                            {
+                                var res = await host.EvaluateJsonAsync(
+                                    LocalBrowserCdpSession.BuildWaitCheckJs(waitText, absentText, refId, stateStr, expectedVal), ct).ConfigureAwait(false);
+                                isMatched = string.Equals(res, "true", StringComparison.OrdinalIgnoreCase);
+                            }
+                            if (isMatched)
                             {
                                 matched = true;
                                 break;
@@ -1872,14 +2038,18 @@ public sealed class BrowserEndpointV1Engine
                 {
                     await host.EnsureCurrentPageUrlSafeAsync(allowAboutBlank: false, ct).ConfigureAwait(false);
                     var readKind = string.Equals(GetStr(cmd, "read"), "html", StringComparison.OrdinalIgnoreCase) ? "html" : "text";
-                    var raw = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildReadPageJs(readKind), ct).ConfigureAwait(false);
-                    var content = "";
-                    try
+                    var content = await host.ReadPageMultiFrameAsync(readKind, ct).ConfigureAwait(false);
+                    if (content == null)
                     {
-                        if (JsonNode.Parse(raw) is JsonObject o)
-                            content = GetStr(o, "text");
+                        var raw = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildReadPageJs(readKind), ct).ConfigureAwait(false);
+                        content = "";
+                        try
+                        {
+                            if (JsonNode.Parse(raw) is JsonObject o)
+                                content = GetStr(o, "text");
+                        }
+                        catch { }
                     }
-                    catch { }
                     var (meta, docKey) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     var receipt = new JsonObject
                     {
@@ -2005,7 +2175,7 @@ public sealed class BrowserEndpointV1Engine
 
         if (!string.Equals(href, "about:blank", StringComparison.OrdinalIgnoreCase))
         {
-            var rawObs = await host.EvaluateJsonAsync(LocalBrowserCdpSession.ObserveDomScript, ct).ConfigureAwait(false);
+            var rawObs = await host.ObserveMultiFrameJsonAsync(ct).ConfigureAwait(false);
             if (JsonNode.Parse(rawObs) is JsonObject obsJson)
             {
                 var title = GetStr(obsJson, "title");
@@ -2197,7 +2367,7 @@ public sealed class BrowserEndpointV1Engine
         var kind = GetStr(readSpec, "kind").ToLowerInvariant();
         if (string.IsNullOrEmpty(kind)) kind = "text";
         var attrName = GetStr(readSpec, "name");
-        var raw = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildReadRefJs(refId, kind, attrName), ct).ConfigureAwait(false);
+        var raw = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildReadRefJs(refId, kind, attrName), ct).ConfigureAwait(false);
         CheckJsErrorOrStaleRef(raw);
         var parsed = JsonNode.Parse(raw) as JsonObject;
         var valNode = parsed?["value"];
@@ -2214,7 +2384,17 @@ public sealed class BrowserEndpointV1Engine
 
     private async Task<(double X, double Y)> LocateRefCenterCoreAsync(string refId, CancellationToken ct)
     {
-        var raw = await host.EvaluateJsonAsync(LocalBrowserCdpSession.BuildLocateRefJs(refId), ct).ConfigureAwait(false);
+        try
+        {
+            var direct = await host.LocateRefCenterAsync(refId, ct).ConfigureAwait(false);
+            if (direct.HasValue)
+                return direct.Value;
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("not found", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new StaleElementRefException(ex.Message);
+        }
+        var raw = await host.EvaluateForRefAsync(refId, LocalBrowserCdpSession.BuildLocateRefJs(refId), ct).ConfigureAwait(false);
         CheckJsErrorOrStaleRef(raw);
         using var doc = JsonDocument.Parse(raw);
         return (doc.RootElement.GetProperty("x").GetDouble(), doc.RootElement.GetProperty("y").GetDouble());
@@ -2547,7 +2727,12 @@ public sealed class BrowserEndpointV1Engine
                     if (kKind == "named")
                         keyStr = MapNamedKey(GetStr(kObj, "key"));
                     else if (kKind == "character")
-                        keyStr = GetStr(kObj, "text");
+                    {
+                        // core_sdk v2 官方 Key::Character 字段名为 "value"（保留 "text" 兼容兜底）
+                        keyStr = GetStr(kObj, "value");
+                        if (string.IsNullOrEmpty(keyStr))
+                            keyStr = GetStr(kObj, "text");
+                    }
                 }
                 if (!string.IsNullOrEmpty(keyStr))
                     list.Add(mods.Count > 0 ? string.Join("+", mods) + "+" + keyStr : keyStr);

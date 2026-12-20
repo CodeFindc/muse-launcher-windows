@@ -80,6 +80,9 @@ internal static class BrowserWindowDockHelper
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
     private static readonly HashSet<string> KnownChromiumProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "chrome", "msedge", "brave", "vivaldi", "opera", "chromium", "thorium", "arc", "360chrome", "360chromex", "browser",
@@ -216,6 +219,24 @@ internal static class BrowserWindowDockHelper
         museWindow.Height = workHeightPx / dpiY;
 
         return (movedBrowser, snap);
+    }
+
+    /// <summary>将已连接的外部浏览器窗口恢复并前置显示，便于用户直接查看当前激活标签页。</summary>
+    public static bool FocusExternalBrowserWindow(int preferredBrowserPid, string? browserLabelHint = null)
+    {
+        var browserHwnd = FindExternalBrowserWindow(preferredBrowserPid, browserLabelHint);
+        if (browserHwnd == IntPtr.Zero) return false;
+        try
+        {
+            if (IsIconic(browserHwnd))
+                ShowWindow(browserHwnd, SW_RESTORE);
+            SetForegroundWindow(browserHwnd);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static void RestoreMainWindow(Window museWindow, DockRestoreSnapshot? snap)

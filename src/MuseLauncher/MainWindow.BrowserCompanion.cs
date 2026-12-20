@@ -229,7 +229,7 @@ public partial class MainWindow
         foreach (var btn in new[]
                  {
                      BtnCompMainChat, BtnCompSideChats, BtnCompManage,
-                     BtnCompRefreshTabs, BtnCompAttachToChat, BtnCompShotToChat
+                     BtnCompRefreshTabs, BtnCompFocusTab, BtnCompAttachToChat, BtnCompShotToChat
                  })
         {
             btn.Background = palette.ButtonBg;
@@ -530,7 +530,8 @@ public partial class MainWindow
                 try
                 {
                     await browserCompanion.ShareTabAsync(curAcct.Id, target, activateInBrowser: true, lifetime.Token);
-                    Toast($"已切换共享目标：{labelText}");
+                    FocusConnectedBrowserWindow();
+                    Toast($"已切换并前置共享目标：{labelText}");
                 }
                 catch (Exception ex) { Toast("切换共享标签失败：" + ex.Message); }
             };
@@ -780,6 +781,27 @@ public partial class MainWindow
         catch (Exception ex) { Toast("刷新标签页失败：" + ex.Message); }
     }
 
+    private async void OnCompFocusTabClick(object sender, RoutedEventArgs e)
+    {
+        var acct = store.FindById(store.GetCurrentId());
+        var item = CompTabCombo.SelectedItem as CompTabItem;
+        if (acct == null || item == null || browserCompanion.ConnectedAccountId != acct.Id) return;
+        try
+        {
+            await browserCompanion.FocusTabInBrowserAsync(acct.Id, item.Tab.Id, lifetime.Token);
+            FocusConnectedBrowserWindow();
+        }
+        catch (Exception ex) { Toast("切换外部浏览器标签失败：" + ex.Message); }
+    }
+
+    private void FocusConnectedBrowserWindow()
+    {
+        var pid = 0;
+        if (browserCompanion.CurrentPort > 0)
+            LocalBrowserCatalog.TryGetManagedBrowserPid(browserCompanion.CurrentPort, out pid);
+        BrowserWindowDockHelper.FocusExternalBrowserWindow(pid, browserCompanion.BrowserVersion);
+    }
+
     private void OnCompTabSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (compUpdatingCombo) return;
@@ -849,6 +871,8 @@ public partial class MainWindow
                 Toast("请先选择一个公网网页标签并点击「🔗 共享此标签」");
                 return;
             }
+            // 将当前标签页置顶到 browser.endpoint.v1 待接管队列，确保即使任务已有其他标签页，Muse 下次 create_target 仍直接接管查看此页
+            browserCompanion.EndpointEngine.QueueUserSharedTab(browserCompanion.Cdp.ActiveTabId);
 
             var nativeReady = browserCompanion.IsBrowserEndpointReadyForAccount(acct.Id);
             var obsJson = nativeReady ? "{}" : await browserCompanion.Cdp.ObservePageAsync(lifetime.Token);

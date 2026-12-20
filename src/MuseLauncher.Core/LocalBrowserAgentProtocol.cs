@@ -511,7 +511,7 @@ public static class LocalBrowserAgentProtocol
             sb.AppendLine($"[已连接本地浏览器并共享标签 · {cleanLabel}]");
             sb.AppendLine($"标题：{cleanTitle}");
             sb.AppendLine($"网址：{cleanUrl}");
-            sb.AppendLine("本地浏览器端点（browser.endpoint.v1）已在线，请直接使用浏览器工具（browser.windows）查看或操作我共享的这个本地浏览器标签页。");
+            sb.AppendLine("本地浏览器端点（browser.endpoint.v1）已在线且我已将该标签页置于优先接管队列，请直接通过本地浏览器工具（browser.windows）接入并查看/操作我共享的这个标签页（无需改用云浏览器）。");
             if (!string.IsNullOrWhiteSpace(userNote))
             {
                 sb.AppendLine();

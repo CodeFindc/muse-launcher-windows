@@ -183,8 +183,9 @@ public class LocalBrowserBridgeTest
         };
         foreach (var js in scripts)
         {
-            Assert.Contains("'[data-muse-ref=\"'+\"@e1\"+'\"]'", js);
-            Assert.DoesNotContain("'[data-muse-ref='+\"@e1\"+']'", js);
+            Assert.Contains("'[data-muse-ref=\"'+r+'\"]'", js);
+            Assert.Contains("findRef(document,\"@e1\")", js);
+            Assert.DoesNotContain("'[data-muse-ref='+", js);
         }
         Assert.Contains("[REDACTED_PASSWORD]", LocalBrowserCdpSession.ObserveDomScript);
         Assert.Contains("[REDACTED_PASSWORD]", LocalBrowserCdpSession.BuildReadRefJs("@e1", "value", ""));
