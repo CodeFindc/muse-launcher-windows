@@ -24,6 +24,7 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
     private int currentPort;
     private string connectedBrowserVersion = "";
     private BrowserApprovalMode approvalMode = BrowserApprovalMode.ConfirmWrites;
+    private bool endpointFullControl = true;
     private bool agentLoopEnabled;
     private DateTimeOffset taskGrantUntilUtc = DateTimeOffset.MinValue;
     private string lastStatusMessage = "未连接本地浏览器";
@@ -61,6 +62,17 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
         set
         {
             lock (stateLock) approvalMode = value;
+            NotifyStateChanged();
+        }
+    }
+
+    /// <summary>官方 browser.endpoint.v1 自主完全控制模式（默认开启，对标官方 Chrome 扩展 Use this browser；Esc 接管、SSRF、VM 黑名单与密码脱敏仍强制生效）。</summary>
+    public bool EndpointFullControl
+    {
+        get { lock (stateLock) return endpointFullControl; }
+        set
+        {
+            lock (stateLock) endpointFullControl = value;
             NotifyStateChanged();
         }
     }
@@ -600,7 +612,13 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
         var myAcctName = ConnectedAccountName;
         if (IsDisposed || myAcctId <= 0 || Cdp.IsPausedByUser) return false;
 
-        var needApproval = LocalBrowserAgentProtocol.RequiresConfirmation(commandName, ApprovalMode) && !IsTaskGrantActive;
+        // 官方 browser.endpoint.v1 在「自主完全控制」模式（且未选 ConfirmAll）下直接放行（对齐官方 Chrome 扩展 Use this browser，
+        // 避免高频导航/点击/输入因等待弹窗而触发 VM RPC 预算超时回退云浏览器）；Esc 接管与 SSRF/黑名单/密码脱敏仍全时硬保护
+        var mode = ApprovalMode;
+        if (EndpointFullControl && mode != BrowserApprovalMode.ConfirmAll)
+            return true;
+
+        var needApproval = LocalBrowserAgentProtocol.RequiresConfirmation(commandName, mode) && !IsTaskGrantActive;
         if (!needApproval) return true;
 
         var handler = ApprovalHandler;
@@ -640,6 +658,9 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
     Task IBrowserEndpointHost.WaitForDocumentReadyAsync(CancellationToken ct, int timeoutMs)
         => Cdp.WaitForDocumentReadyInternalAsync(ct, timeoutMs);
 
+    Task IBrowserEndpointHost.WaitForNavigationAsync(string? previousUrl, string? targetUrl, CancellationToken ct, int timeoutMs)
+        => Cdp.WaitForNavigationInternalAsync(previousUrl, targetUrl, ct, timeoutMs);
+
     Task<string> IBrowserEndpointHost.EnsureCurrentPageUrlSafeAsync(bool allowAboutBlank, CancellationToken ct)
         => Cdp.EnsureCurrentPageUrlSafeInternalAsync(allowAboutBlank, ct);
 
@@ -648,6 +669,9 @@ public sealed class LocalBrowserCompanionService : IMuseBrowserCommandBridge, IB
         if (paused) PauseForUserTakeover(reason);
         else ResumeAgentControl(reason);
     }
+
+    void IBrowserEndpointHost.UpdateActiveTabMetadata(string? url, string? title)
+        => Cdp.UpdateActiveMetaFromEndpoint(url, title);
 
     void IBrowserEndpointHost.LogActivity(string command, string target, bool ok, string detail)
         => Cdp.LogExternalActivity(command, target, ok, detail);

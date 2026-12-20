@@ -192,6 +192,10 @@
                     <CheckBox x:Name="CbKeepAliveOnExit" Content="退出启动器时保持无代理外部浏览器运行" IsChecked="False"
                               Foreground="#C3C8D0" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,14,2"
                               Checked="OnPersistenceOptionChanged" Unchecked="OnPersistenceOptionChanged"/>
+                    <CheckBox x:Name="CbEndpointFullControl" Content="Muse 完全控制本地浏览器（同 Use this browser · Esc 随时接管）" IsChecked="True"
+                              Foreground="#C3C8D0" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,14,2"
+                              ToolTip="开启后 Muse 可通过官方 browser.endpoint.v1 自主新开标签页、访问网页与点击输入；随时按 Esc 紧急接管，SSRF/黑名单与密码脱敏始终生效"
+                              Checked="OnPersistenceOptionChanged" Unchecked="OnPersistenceOptionChanged"/>
                     <TextBlock x:Name="TvProfileStatus" Text="" FontSize="11.5"
                                Foreground="#8A9099" VerticalAlignment="Center" Margin="0,0,0,2"/>
                 </WrapPanel>

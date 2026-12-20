@@ -64,6 +64,8 @@ public sealed class LocalBrowserConfig
     public bool RestoreLastSession { get; set; } = true;
     /// <summary>退出 MuseLauncher 时保留无内置代理桥且非强制代理的外部浏览器运行（默认关闭，需用户显式开启）。</summary>
     public bool KeepBrowserRunningOnExit { get; set; } = false;
+    /// <summary>允许 Muse 通过官方 browser.endpoint.v1 端点自主新开标签、导航与操作已连接本地浏览器（对标官方「Use this browser」，仍受 Esc 紧急接管、SSRF/黑名单与密码脱敏硬保护）。</summary>
+    public bool EndpointFullControl { get; set; } = true;
 }
 
 public static class LocalBrowserConfigStore
@@ -1344,11 +1346,22 @@ public static class LocalBrowserCatalog
 
     public static async Task<CdpTabTarget?> CreateTabAsync(int port, string? initialUrl = null, CancellationToken ct = default)
     {
-        var safeUrl = string.IsNullOrWhiteSpace(initialUrl)
-            ? "about:blank"
-            : (LocalBrowserAgentProtocol.ValidateNavigationUrl(initialUrl)
-                ?? throw new ArgumentException("仅允许打开 http:// 或 https:// 网址", nameof(initialUrl)));
-        var endpoint = $"http://127.0.0.1:{port}/json/new?{Uri.EscapeDataString(safeUrl)}";
+        var raw = (initialUrl ?? "").Trim();
+        string safeUrl;
+        if (string.IsNullOrEmpty(raw) || string.Equals(raw, "about:blank", StringComparison.OrdinalIgnoreCase))
+        {
+            safeUrl = "about:blank";
+        }
+        else
+        {
+            safeUrl = LocalBrowserAgentProtocol.ValidateNavigationUrl(raw)
+                ?? throw new ArgumentException("仅允许打开 http://、https:// 或 about:blank 网址", nameof(initialUrl));
+        }
+        if (safeUrl.Any(ch => char.IsControl(ch) || char.IsWhiteSpace(ch)))
+            throw new ArgumentException("网址包含非法控制或空白字符", nameof(initialUrl));
+
+        // Chromium DevTools /json/new?<url> 直接将查询串原样传入 GURL（不解码 %3A/%2F），必须传未转义 URL
+        var endpoint = $"http://127.0.0.1:{port}/json/new?{safeUrl}";
         using var http = CreateLoopbackHttpClient(TimeSpan.FromSeconds(5));
         HttpResponseMessage resp;
         try

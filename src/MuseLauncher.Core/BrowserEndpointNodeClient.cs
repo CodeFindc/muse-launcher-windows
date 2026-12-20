@@ -13,10 +13,11 @@ namespace MuseLauncher.Core;
 /// </summary>
 public sealed class BrowserEndpointNodeClient : IAsyncDisposable
 {
-    private const int KeepaliveIntervalMs = 25_000;
-    private const int MaxInvocationsInFlight = 8;
+    private const int KeepaliveIntervalMs = 20_000;
+    private const int MaxInvocationsInFlight = 16;
     private const int RememberedInvokeIds = 256;
     private const int MaxResultBytes = 8 * 1024 * 1024;
+    private const string PathClientRuntimeState = "/api/client/runtime-state";
 
     private sealed class SessionTracker
     {
@@ -300,7 +301,59 @@ public sealed class BrowserEndpointNodeClient : IAsyncDisposable
             if (Volatile.Read(ref sessionGeneration) != myGen || ct.IsCancellationRequested)
                 return (SessionEndReason.Disconnected, null);
 
-            // 1. POST /chat/subscribe 订阅事件流
+            var regPayloadBytes = Encoding.UTF8.GetBytes(
+                engine.BuildRegisterCapabilitiesPayload(ep.ClientId, ep.DisplayName, connGen).ToJsonString());
+
+            // 严格对齐官方 Chrome 扩展 5 步注册序列：
+            // 1. POST /client/register-capabilities（首次声明节点身份）
+            var preRegResp = await noise.RequestOnOpenAsync(
+                "POST",
+                MuseNodeProtocol.PathRegisterCapabilities,
+                "application/json",
+                regPayloadBytes,
+                ct,
+                allowReconnect: false).ConfigureAwait(false);
+            if (!preRegResp.Ok)
+            {
+                var err = $"初始注册浏览器端点失败: {preRegResp.Error ?? ("HTTP " + preRegResp.Status)}";
+                if (Volatile.Read(ref sessionGeneration) == myGen)
+                    SetState(MuseNodeConnectionState.Failed, err);
+                return (SessionEndReason.Disconnected, err);
+            }
+
+            // 2. POST /api/client/runtime-state { app_visibility: "foreground" }（告知 VM 浏览器处于前台可接单）
+            var rtResp = await noise.RequestOnOpenAsync(
+                "POST",
+                PathClientRuntimeState,
+                "application/json",
+                Encoding.UTF8.GetBytes("{\"app_visibility\":\"foreground\"}"),
+                ct,
+                allowReconnect: false).ConfigureAwait(false);
+            if (!rtResp.Ok)
+            {
+                var err = $"上报浏览器前台状态失败: {rtResp.Error ?? ("HTTP " + rtResp.Status)}";
+                if (Volatile.Read(ref sessionGeneration) == myGen)
+                    SetState(MuseNodeConnectionState.Failed, err);
+                return (SessionEndReason.Disconnected, err);
+            }
+
+            // 3. POST /api/ping { presence: "away" }（与官方 Chrome 扩展一致，避免与前台 muse.ai 网页抢占对话焦点）
+            var initPing = await noise.RequestOnOpenAsync(
+                "POST",
+                MuseNodeProtocol.PathPing,
+                "application/json",
+                Encoding.UTF8.GetBytes("{\"presence\":\"away\"}"),
+                ct,
+                allowReconnect: false).ConfigureAwait(false);
+            if (!initPing.Ok)
+            {
+                var err = $"浏览器节点初始心跳失败: {initPing.Error ?? ("HTTP " + initPing.Status)}";
+                if (Volatile.Read(ref sessionGeneration) == myGen)
+                    SetState(MuseNodeConnectionState.Failed, err);
+                return (SessionEndReason.Disconnected, err);
+            }
+
+            // 4. POST /chat/subscribe 订阅事件流
             var (subRes, sid) = await noise.SubscribeStreamAsync(
                 MuseNodeProtocol.PathChatSubscribe,
                 Encoding.UTF8.GetBytes("{}"),
@@ -346,13 +399,12 @@ public sealed class BrowserEndpointNodeClient : IAsyncDisposable
             }
             subscribeStreamId = sid;
 
-            // 2. POST /client/register-capabilities 注册官方 browser.endpoint.v1 能力
-            var regPayload = engine.BuildRegisterCapabilitiesPayload(ep.ClientId, ep.DisplayName, connGen);
+            // 5. /chat/subscribe 就绪后二次 POST /client/register-capabilities 认领活跃流（触发 VM 下发 inventory 与策略）
             var regResp = await noise.RequestOnOpenAsync(
                 "POST",
                 MuseNodeProtocol.PathRegisterCapabilities,
                 "application/json",
-                Encoding.UTF8.GetBytes(regPayload.ToJsonString()),
+                regPayloadBytes,
                 ct,
                 allowReconnect: false).ConfigureAwait(false);
 
@@ -393,7 +445,7 @@ public sealed class BrowserEndpointNodeClient : IAsyncDisposable
                     break;
                 }
 
-                var pingBody = Encoding.UTF8.GetBytes("{\"presence\":\"active\"}");
+                var pingBody = Encoding.UTF8.GetBytes("{\"presence\":\"away\"}");
                 var pingResp = await noise.RequestOnOpenAsync("POST", MuseNodeProtocol.PathPing, "application/json", pingBody, ct, allowReconnect: false).ConfigureAwait(false);
                 if (!pingResp.Ok)
                 {

@@ -63,8 +63,10 @@ public partial class MainWindow
 
     private void InitBrowserCompanion()
     {
+        var initialBrowserCfg = LocalBrowserConfigStore.Load();
         browserCompanion = new LocalBrowserCompanionService
         {
+            EndpointFullControl = initialBrowserCfg.EndpointFullControl,
             ApprovalHandler = EnqueueNativeBrowserApprovalAsync,
             SharedCapabilitiesChangedAsync = SyncBrowserCapabilitiesToNodeAsync,
         };
@@ -152,9 +154,16 @@ public partial class MainWindow
     internal void TrySyncBrowserEndpointIfConnected(long accountId)
     {
         if (closing || browserCompanion == null || accountId <= 0) return;
-        if (!browserCompanion.HasAnyConnectedEndpoint || browserCompanion.ConnectedAccountId != accountId) return;
-        if (browserCompanion.IsBrowserEndpointReadyForAccount(accountId)) return;
-        _ = Task.Run(() => SyncBrowserCapabilitiesToNodeAsync(accountId));
+        if (browserCompanion.HasAnyConnectedEndpoint)
+        {
+            if (browserCompanion.ConnectedAccountId != accountId) return;
+            if (browserCompanion.IsBrowserEndpointReadyForAccount(accountId)) return;
+            _ = Task.Run(() => SyncBrowserCapabilitiesToNodeAsync(accountId));
+            return;
+        }
+        // 若当前账号尚未在启动器内点开伴侣条，但已有本账号绑定的外部浏览器在 9222 运行，则在凭据就绪时自动静默接入并注册 browser.endpoint.v1
+        if (store.GetCurrentId() == accountId)
+            _ = Dispatcher.BeginInvoke(() => { if (!closing && !browserCompanion.HasAnyConnectedEndpoint) _ = TrySilentDiscoverBrowserForCompanionAsync(); });
     }
 
     private async Task SyncBrowserCapabilitiesToNodeAsync(long accountId)
@@ -370,9 +379,12 @@ public partial class MainWindow
             var grantTag = browserCompanion.IsTaskGrantActive ? " · 5m放行" : "";
             if (endpointReady)
             {
+                var ctrlTag = browserCompanion.EndpointFullControl && browserCompanion.ApprovalMode != BrowserApprovalMode.ConfirmAll
+                    ? "完全控制"
+                    : "需确认";
                 TvCompStatus.Text = sharedTabs.Count > 0
-                    ? $"● Muse 浏览器在线 (:{browserCompanion.CurrentPort} · {sharedTabs.Count}共享标签{grantTag})"
-                    : $"● Muse 浏览器在线 (:{browserCompanion.CurrentPort} · 请共享标签或直接让 Muse 打开{grantTag})";
+                    ? $"● Muse 浏览器在线 ({ctrlTag} · :{browserCompanion.CurrentPort} · {sharedTabs.Count}共享标签{grantTag})"
+                    : $"● Muse 浏览器在线 ({ctrlTag} · :{browserCompanion.CurrentPort} · 支持自主新开访问{grantTag})";
                 TvCompStatus.Foreground = new SolidColorBrush(Color.FromRgb(0x34, 0xD3, 0x99));
             }
             else if (endpointState is MuseNodeConnectionState.Connecting or MuseNodeConnectionState.Reconnecting)

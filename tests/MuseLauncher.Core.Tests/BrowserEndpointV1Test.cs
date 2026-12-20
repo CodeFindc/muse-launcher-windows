@@ -434,13 +434,28 @@ public class BrowserEndpointV1Test
         Assert.Equal("stopped", obsWhileHuman["result"]?["report"]?["report"]?["outcome"]?["failure"]?["code"]?.GetValue<string>());
         Assert.Equal("controlUnavailable", obsWhileHuman["result"]?["report"]?["report"]?["outcome"]?["failure"]?["detail"]?.GetValue<string>());
 
+        // 10b. Resume agent control before creating a new tab
+        var ctrlBack = await CallAsync("r-ctrl-2", "browser.task.control", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-life",
+            ["operation_id"] = "op-ctrl-2",
+            ["operation_sequence"] = 4,
+            ["binding_id"] = bindingId,
+            ["expected_control_epoch"] = 2,
+            ["control_mode"] = "agent",
+            ["reason"] = "explicit",
+        });
+        Assert.Equal(3, ctrlBack["result"]?["control_epoch"]?.GetValue<int>());
+        Assert.False(host.IsPausedByUser);
+
         // 11. While tab:1 (user-shared) is still owned by bt-1, a 2nd create_target creates a fresh blank tab (tab:2)
         var ct2 = await CallAsync("r-ct-2", "browser.task.create_target", new JsonObject
         {
             ["expected_websocket_generation"] = 1,
             ["expected_browser_instance_id"] = "inst-life",
             ["operation_id"] = "op-ct-2",
-            ["operation_sequence"] = 4,
+            ["operation_sequence"] = 5,
             ["binding_id"] = bindingId,
             ["url"] = "about:blank",
         });
@@ -467,7 +482,7 @@ public class BrowserEndpointV1Test
             ["expected_websocket_generation"] = 1,
             ["expected_browser_instance_id"] = "inst-life",
             ["operation_id"] = "op-ret-1",
-            ["operation_sequence"] = 5,
+            ["operation_sequence"] = 6,
             ["binding_id"] = bindingId,
         });
         Assert.Equal("retired", ret["result"]?["state"]?.GetValue<string>());
@@ -668,6 +683,368 @@ public class BrowserEndpointV1Test
         finally
         {
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task BlockedPolicy_SupportsVmDomainsAndExemptDomainsSchema()
+    {
+        var host = new FakeEndpointHost();
+        var engine = new BrowserEndpointV1Engine(host, runtimeIncarnation: "inst-bp");
+        engine.UpdateConnectionGeneration(1);
+        const string nodeId = "chrome-ext.bp";
+
+        async Task<JsonObject> CallAsync(string reqId, string method, JsonObject p)
+        {
+            var reply = await engine.ExecuteInvokeAsync(WrapEnvelope(nodeId, "inst-bp", 1, reqId, method, p), nodeId, 1, CancellationToken.None);
+            return (JsonObject)JsonNode.Parse(reply.PayloadJson)!;
+        }
+
+        var reg = await CallAsync("r1", "browser.task.register", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-bp",
+            ["operation_id"] = "op-1",
+            ["operation_sequence"] = 1,
+            ["browser_task_id"] = "bt-bp",
+            ["storage_mode"] = "shared",
+            ["navigation_consent_mode"] = "enforced",
+        });
+        var bid = reg["result"]!["binding_id"]!.GetValue<string>();
+        await CallAsync("r2", "browser.task.create_target", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-bp",
+            ["operation_id"] = "op-2",
+            ["operation_sequence"] = 2,
+            ["binding_id"] = bid,
+            ["url"] = "about:blank",
+        });
+        await CallAsync("r3", "browser.task.blocked_policy", new JsonObject
+        {
+            ["expected_websocket_generation"] = 1,
+            ["expected_browser_instance_id"] = "inst-bp",
+            ["operation_id"] = "op-3",
+            ["operation_sequence"] = 3,
+            ["revision"] = 1,
+            ["sites"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["id"] = "muse_products",
+                    ["name"] = "Muse product sites",
+                    ["domains"] = new JsonArray { "meta.ai", "ecto1.ai" },
+                    ["exempt_domains"] = new JsonArray { "dev.meta.ai" },
+                },
+            },
+        });
+        var prep = await CallAsync("r4", "page.prepare", new JsonObject
+        {
+            ["apiVersion"] = 2,
+            ["request"] = new JsonObject
+            {
+                ["operationId"] = "op-prep",
+                ["scope"] = new JsonObject
+                {
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-bp", ["bindingId"] = bid },
+                    ["nativePage"] = new JsonObject { ["kind"] = "cdpTarget", ["browserInstanceId"] = "inst-bp", ["targetId"] = "tab:1" },
+                    ["generation"] = 1,
+                    ["storageMode"] = "shared",
+                },
+                ["budget"] = new JsonObject { ["remainingMs"] = 10000 },
+            },
+        });
+        var pageRef = prep["result"]!["page"]!.GetValue<string>();
+
+        // meta.ai & sub.meta.ai blocked
+        var blk = await CallAsync("r5", "page.perform", new JsonObject
+        {
+            ["apiVersion"] = 2,
+            ["request"] = new JsonObject
+            {
+                ["operationId"] = "op-blk",
+                ["page"] = pageRef,
+                ["task"] = new JsonObject { ["browserTaskId"] = "bt-bp", ["bindingId"] = bid },
+                ["command"] = new JsonObject { ["kind"] = "navigate", ["url"] = "https://www.meta.ai/chat" },
+                ["budget"] = new JsonObject { ["remainingMs"] = 10000 },
+            },
+        });
+        Assert.Equal("navigationBlocked", blk["result"]?["report"]?["report"]?["outcome"]?["failure"]?["code"]?.GetValue<string>());
+
+        // dev.meta.ai is in exempt_domains -> allowed!
+        var exempt = await CallAsync("r6", "page.perform", new JsonObject
+        {
+            ["apiVersion"] = 2,
+            ["request"] = new JsonObject
+            {
+                ["operationId"] = "op-ex",
+                ["page"] = pageRef,
+                ["task"] = new JsonObject { ["browserTaskId"] = "bt-bp", ["bindingId"] = bid },
+                ["command"] = new JsonObject { ["kind"] = "navigate", ["url"] = "https://dev.meta.ai/" },
+                ["budget"] = new JsonObject { ["remainingMs"] = 10000 },
+            },
+        });
+        Assert.Equal("finished", exempt["result"]?["report"]?["report"]?["outcome"]?["kind"]?.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task EndToEnd_NewBlankTab_NavigateFromAboutBlank_FullControl_AndEscTakeover()
+    {
+        using var tcp = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        tcp.Start();
+        var port = ((System.Net.IPEndPoint)tcp.LocalEndpoint).Port;
+        tcp.Stop();
+
+        using var listener = new System.Net.HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+
+        var createdTabs = new List<(string Id, string Url)>();
+        var lastRawNewQuery = "";
+        var currentHref = "about:blank";
+        var navEvaluationsAfterNavigate = 0;
+        var navigatedToUrl = "";
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                System.Net.HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); }
+                catch { break; }
+
+                if (ctx.Request.IsWebSocketRequest)
+                {
+                    var wsCtx = await ctx.AcceptWebSocketAsync(null);
+                    _ = Task.Run(async () =>
+                    {
+                        var ws = wsCtx.WebSocket;
+                        var buf = new byte[64 * 1024];
+                        while (ws.State == System.Net.WebSockets.WebSocketState.Open && !cts.IsCancellationRequested)
+                        {
+                            var res = await ws.ReceiveAsync(buf, cts.Token);
+                            if (res.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) break;
+                            using var doc = JsonDocument.Parse(System.Text.Encoding.UTF8.GetString(buf, 0, res.Count));
+                            var id = doc.RootElement.GetProperty("id").GetInt32();
+                            var method = doc.RootElement.GetProperty("method").GetString() ?? "";
+
+                            object resultObj;
+                            if (method == "Page.navigate")
+                            {
+                                navigatedToUrl = doc.RootElement.GetProperty("params").GetProperty("url").GetString() ?? "";
+                                // 模拟真实浏览器：Page.navigate 立即返回，前 1 次轮询仍在 about:blank，第 2 次才提交新页面
+                                navEvaluationsAfterNavigate = 0;
+                                resultObj = new { frameId = "F1" };
+                            }
+                            else if (method == "Runtime.evaluate")
+                            {
+                                var expr = doc.RootElement.GetProperty("params").GetProperty("expression").GetString() ?? "";
+                                if (expr.Contains("state:String(document.readyState", StringComparison.Ordinal))
+                                {
+                                    navEvaluationsAfterNavigate++;
+                                    if (navEvaluationsAfterNavigate >= 2 && !string.IsNullOrEmpty(navigatedToUrl))
+                                        currentHref = navigatedToUrl;
+                                    var stJson = JsonSerializer.Serialize(new { href = currentHref, state = "complete" });
+                                    resultObj = new { result = new { value = stJson } };
+                                }
+                                else if (string.Equals(expr.Trim(), "location.href || ''", StringComparison.Ordinal))
+                                {
+                                    resultObj = new { result = new { value = currentHref } };
+                                }
+                                else if (expr.Contains("contentType", StringComparison.Ordinal))
+                                {
+                                    var info = JsonSerializer.Serialize(new
+                                    {
+                                        url = currentHref,
+                                        title = currentHref == "about:blank" ? "" : "IP Info",
+                                        contentType = "text/html",
+                                        readyState = "complete",
+                                        width = 1280,
+                                        height = 800,
+                                        deviceScaleFactor = 1.0,
+                                        scrollX = 0,
+                                        scrollY = 0,
+                                        scrollMaxY = 200,
+                                    });
+                                    resultObj = new { result = new { value = info } };
+                                }
+                                else
+                                {
+                                    resultObj = new { result = new { value = "{}" } };
+                                }
+                            }
+                            else
+                            {
+                                resultObj = new { };
+                            }
+
+                            var reply = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { id, result = resultObj }));
+                            await ws.SendAsync(reply, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token);
+                        }
+                    }, cts.Token);
+                    continue;
+                }
+
+                var rawUrl = ctx.Request.RawUrl ?? "";
+                var path = ctx.Request.Url?.AbsolutePath ?? "";
+                if (path == "/json/new")
+                {
+                    var qIdx = rawUrl.IndexOf('?');
+                    lastRawNewQuery = qIdx >= 0 ? rawUrl[(qIdx + 1)..] : "";
+                    var newId = "TAB-NEW-" + (createdTabs.Count + 1);
+                    var tabUrl = string.IsNullOrEmpty(lastRawNewQuery) ? "about:blank" : lastRawNewQuery;
+                    createdTabs.Add((newId, tabUrl));
+                    var json = JsonSerializer.Serialize(new
+                    {
+                        id = newId,
+                        type = "page",
+                        title = "",
+                        url = tabUrl,
+                        webSocketDebuggerUrl = $"ws://127.0.0.1:{port}/devtools/page/{newId}",
+                    });
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.OutputStream.WriteAsync(bytes, cts.Token);
+                    ctx.Response.Close();
+                }
+                else if (path == "/json/list" || path == "/json")
+                {
+                    var arr = createdTabs.Select(t => new
+                    {
+                        id = t.Id,
+                        type = "page",
+                        title = "",
+                        url = t.Url == "about:blank" ? currentHref : t.Url,
+                        webSocketDebuggerUrl = $"ws://127.0.0.1:{port}/devtools/page/{t.Id}",
+                    }).ToArray();
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(arr));
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.OutputStream.WriteAsync(bytes, cts.Token);
+                    ctx.Response.Close();
+                }
+                else
+                {
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.Close();
+                }
+            }
+        }, cts.Token);
+
+        try
+        {
+            // 非法协议 file:// 仍必须被 CreateTabAsync 拒绝
+            await Assert.ThrowsAsync<ArgumentException>(() => LocalBrowserCatalog.CreateTabAsync(port, "file:///C:/Windows/win.ini", cts.Token));
+
+            await using var companion = new LocalBrowserCompanionService { EndpointFullControl = true };
+            var approvalInvoked = 0;
+            companion.ApprovalHandler = (_, _) =>
+            {
+                Interlocked.Increment(ref approvalInvoked);
+                return Task.FromResult(BrowserBridgeApprovalDecision.Deny);
+            };
+            var ep = new CdpBrowserEndpoint(port, "Chrome/159.0", "Mozilla/5.0", $"ws://127.0.0.1:{port}/devtools/browser/1");
+            await companion.ConnectEndpointAsync(1, ep, autoAttachFirstTab: false, autoAuthorizeFirstTab: false, cts.Token);
+
+            var engine = companion.EndpointEngine;
+            engine.UpdateConnectionGeneration(1);
+            const string nodeId = "chrome-ext.e2e";
+
+            async Task<JsonObject> CallAsync(string reqId, string method, JsonObject p)
+            {
+                var reply = await engine.ExecuteInvokeAsync(
+                    WrapEnvelope(nodeId, engine.RuntimeIncarnation, 1, reqId, method, p), nodeId, 1, cts.Token);
+                Assert.True(reply.TransportOk);
+                return (JsonObject)JsonNode.Parse(reply.PayloadJson)!;
+            }
+
+            // 1. Register + create_target (0 shared tabs -> must open a brand-new about:blank tab without throwing or prompting!)
+            var reg = await CallAsync("r1", "browser.task.register", new JsonObject
+            {
+                ["expected_websocket_generation"] = 1,
+                ["expected_browser_instance_id"] = engine.RuntimeIncarnation,
+                ["operation_id"] = "op-1",
+                ["operation_sequence"] = 1,
+                ["browser_task_id"] = "bt-new",
+                ["storage_mode"] = "shared",
+                ["navigation_consent_mode"] = "enforced",
+            });
+            var bid = reg["result"]!["binding_id"]!.GetValue<string>();
+
+            var ctRes = await CallAsync("r2", "browser.task.create_target", new JsonObject
+            {
+                ["expected_websocket_generation"] = 1,
+                ["expected_browser_instance_id"] = engine.RuntimeIncarnation,
+                ["operation_id"] = "op-2",
+                ["operation_sequence"] = 2,
+                ["binding_id"] = bid,
+                ["url"] = "about:blank",
+            });
+            Assert.Equal("tab:1", ctRes["result"]?["target_id"]?.GetValue<string>());
+            Assert.Equal("about:blank", lastRawNewQuery); // 必须未做 %3A 转义！
+            Assert.Equal(0, approvalInvoked);
+
+            // 2. page.prepare on about:blank succeeds
+            var prep = await CallAsync("r3", "page.prepare", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-prep",
+                    ["scope"] = new JsonObject
+                    {
+                        ["task"] = new JsonObject { ["browserTaskId"] = "bt-new", ["bindingId"] = bid },
+                        ["nativePage"] = new JsonObject { ["kind"] = "cdpTarget", ["browserInstanceId"] = engine.RuntimeIncarnation, ["targetId"] = "tab:1" },
+                        ["generation"] = 1,
+                        ["storageMode"] = "shared",
+                    },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            var pageRef = prep["result"]!["page"]!.GetValue<string>();
+            Assert.Equal("finished", prep["result"]?["report"]?["report"]?["outcome"]?["kind"]?.GetValue<string>());
+
+            // 3. page.perform(navigate) from about:blank -> https://example.com/ip waits for commit & succeeds autonomously!
+            var nav = await CallAsync("r4", "page.perform", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-nav",
+                    ["page"] = pageRef,
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-new", ["bindingId"] = bid },
+                    ["command"] = new JsonObject { ["kind"] = "navigate", ["url"] = "https://example.com/ip" },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 15000 },
+                },
+            });
+            Assert.Equal("finished", nav["result"]?["report"]?["report"]?["outcome"]?["kind"]?.GetValue<string>());
+            Assert.Equal("https://example.com/ip", nav["result"]?["report"]?["report"]?["pageMetadata"]?["metadata"]?["url"]?.GetValue<string>());
+            Assert.Equal(0, approvalInvoked);
+
+            // 4. Esc takeover still blocks immediately!
+            companion.PauseForUserTakeover();
+            var blocked = await CallAsync("r5", "page.perform", new JsonObject
+            {
+                ["apiVersion"] = 2,
+                ["request"] = new JsonObject
+                {
+                    ["operationId"] = "op-esc",
+                    ["page"] = pageRef,
+                    ["task"] = new JsonObject { ["browserTaskId"] = "bt-new", ["bindingId"] = bid },
+                    ["command"] = new JsonObject { ["kind"] = "reload" },
+                    ["budget"] = new JsonObject { ["remainingMs"] = 10000 },
+                },
+            });
+            Assert.Equal("stopped", blocked["result"]?["report"]?["report"]?["outcome"]?["failure"]?["code"]?.GetValue<string>());
+            Assert.Equal("controlUnavailable", blocked["result"]?["report"]?["report"]?["outcome"]?["failure"]?["detail"]?.GetValue<string>());
+        }
+        finally
+        {
+            cts.Cancel();
+            try { listener.Stop(); } catch { }
+            try { await serverTask; } catch { }
         }
     }
 }

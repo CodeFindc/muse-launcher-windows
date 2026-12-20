@@ -64,6 +64,7 @@ public partial class LocalBrowserWindow : Window
         EtPort.Text = (companion.CurrentPort > 0 ? companion.CurrentPort : browserConfig.DebugPort).ToString();
         CbRestoreSession.IsChecked = browserConfig.RestoreLastSession;
         CbKeepAliveOnExit.IsChecked = browserConfig.KeepBrowserRunningOnExit;
+        CbEndpointFullControl.IsChecked = companion.EndpointFullControl;
         BrowserCombo.ItemsSource = new[] { new LocalBrowserInfo("scanning", "正在扫描本机支持的 Chromium 浏览器…", "") };
         BrowserCombo.SelectedIndex = 0;
         PopulateApprovalModes();
@@ -195,6 +196,8 @@ public partial class LocalBrowserWindow : Window
                 ApprovalModeCombo.SelectedIndex = idx;
             if (CbAgentLoop.IsChecked != companion.AgentLoopEnabled)
                 CbAgentLoop.IsChecked = companion.AgentLoopEnabled;
+            if (CbEndpointFullControl.IsChecked != companion.EndpointFullControl)
+                CbEndpointFullControl.IsChecked = companion.EndpointFullControl;
             if (companion.CurrentPort > 0 && EtPort.Text != companion.CurrentPort.ToString())
                 EtPort.Text = companion.CurrentPort.ToString();
         }
@@ -240,6 +243,7 @@ public partial class LocalBrowserWindow : Window
         CbAgentLoop.Foreground = palette.SecondaryText;
         CbRestoreSession.Foreground = palette.SecondaryText;
         CbKeepAliveOnExit.Foreground = palette.SecondaryText;
+        CbEndpointFullControl.Foreground = palette.SecondaryText;
 
         foreach (var card in new[] { CardConnect, CardTabs, CardAgent, PaneDebug, PaneAudit })
         {
@@ -435,6 +439,7 @@ public partial class LocalBrowserWindow : Window
             browserConfig.DebugPort = ParsePortOrDefault();
             browserConfig.RestoreLastSession = CbRestoreSession.IsChecked == true;
             browserConfig.KeepBrowserRunningOnExit = CbKeepAliveOnExit.IsChecked == true;
+            browserConfig.EndpointFullControl = CbEndpointFullControl.IsChecked == true;
             var info = GetSelectedValidBrowser();
             if (info != null)
                 browserConfig.SelectedExecutablePath = info.ExecutablePath;
@@ -463,6 +468,7 @@ public partial class LocalBrowserWindow : Window
     private void OnPersistenceOptionChanged(object sender, RoutedEventArgs e)
     {
         if (initializingUi) return;
+        companion.EndpointFullControl = CbEndpointFullControl.IsChecked == true;
         SaveBrowserConfig();
         LocalBrowserCatalog.UpdateKeepAliveForAll(browserConfig.KeepBrowserRunningOnExit);
     }

@@ -35,8 +35,11 @@ public interface IBrowserEndpointHost
     Task<JsonElement> SendCdpAsync(string method, object? parameters, CancellationToken ct);
     Task DispatchKeyChordAsync(string chord, CancellationToken ct);
     Task WaitForDocumentReadyAsync(CancellationToken ct, int timeoutMs = 6000);
+    Task WaitForNavigationAsync(string? previousUrl, string? targetUrl, CancellationToken ct, int timeoutMs = 12000)
+        => WaitForDocumentReadyAsync(ct, timeoutMs);
     Task<string> EnsureCurrentPageUrlSafeAsync(bool allowAboutBlank, CancellationToken ct);
     void SetControlPaused(bool paused, string? reason);
+    void UpdateActiveTabMetadata(string? url, string? title) { }
     void LogActivity(string command, string target, bool ok, string detail);
 }
 
@@ -135,6 +138,7 @@ public sealed class BrowserEndpointV1Engine
     private readonly Queue<string> mutationCacheOrder = new();
     private readonly Dictionary<string, JsonObject> closeReceiptCache = new(StringComparer.Ordinal);
     private readonly HashSet<string> blockedPolicyHosts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> blockedPolicyExemptHosts = new(StringComparer.OrdinalIgnoreCase);
 
     private int nextNumericTabId = 1;
     private int connectionGeneration;
@@ -192,6 +196,7 @@ public sealed class BrowserEndpointV1Engine
             mutationCacheOrder.Clear();
             closeReceiptCache.Clear();
             blockedPolicyHosts.Clear();
+            blockedPolicyExemptHosts.Clear();
         }
     }
 
@@ -446,6 +451,7 @@ public sealed class BrowserEndpointV1Engine
                 }
             }
 
+            host.LogActivity("browser.task.inventory", $"gen={connectionGeneration}", true, $"bindings={bindingsArr.Count}, targets={targetsArr.Count}");
             return new JsonObject
             {
                 ["browser_instance_id"] = RuntimeIncarnation,
@@ -590,9 +596,6 @@ public sealed class BrowserEndpointV1Engine
         {
             throw new EndpointFailureException("unsupported_task_mode");
         }
-        var blackholeMode = GetStr(p, "central_blackhole_mode");
-        if (!string.IsNullOrEmpty(blackholeMode) && !string.Equals(blackholeMode, "enforced", StringComparison.Ordinal))
-            throw new EndpointFailureException("unsupported_task_mode");
 
         lock (stateLock)
         {
@@ -705,14 +708,8 @@ public sealed class BrowserEndpointV1Engine
         var createdNewBlank = false;
         if (string.IsNullOrEmpty(chosenCdpTabId))
         {
-            // 若没有可接管的共享标签或任务请求第 2+ 个新标签：走审批后新建隔离空白标签页
-            var approved = await host.RequestApprovalIfNeededAsync(
-                "browser.open",
-                "Muse 请求在本地浏览器中新建标签页",
-                p.ToJsonString(),
-                isWriteAction: true,
-                ct).ConfigureAwait(false);
-            if (!approved)
+            // 若用户已按 Esc 人工接管，拒绝新开标签页；否则直接新建空白容器标签页（与官方 Chrome 扩展一致，不阻塞紧迫的 create_target RPC 预算）
+            if (host.IsPausedByUser)
                 throw new EndpointFailureException("target_unavailable");
 
             var created = await host.CreateBlankTabAsync(background, ct).ConfigureAwait(false);
@@ -931,21 +928,39 @@ public sealed class BrowserEndpointV1Engine
             if (rev < blockedPolicyRevision) throw new EndpointFailureException("stale_policy");
             blockedPolicyRevision = rev;
             blockedPolicyHosts.Clear();
+            blockedPolicyExemptHosts.Clear();
             if (p["sites"] is JsonArray arr)
             {
                 foreach (var item in arr)
                 {
                     if (item is JsonObject so)
                     {
-                        var h = GetStr(so, "host").Trim().ToLowerInvariant();
+                        var h = GetStr(so, "host").Trim().TrimEnd('.').ToLowerInvariant();
                         if (!string.IsNullOrEmpty(h)) blockedPolicyHosts.Add(h);
+                        if (so["domains"] is JsonArray domArr)
+                        {
+                            foreach (var d in domArr)
+                            {
+                                if (d is JsonValue djv && djv.TryGetValue<string>(out var ds) && !string.IsNullOrWhiteSpace(ds))
+                                    blockedPolicyHosts.Add(ds.Trim().TrimEnd('.').ToLowerInvariant());
+                            }
+                        }
+                        if (so["exempt_domains"] is JsonArray exArr)
+                        {
+                            foreach (var ex in exArr)
+                            {
+                                if (ex is JsonValue ejv && ejv.TryGetValue<string>(out var es) && !string.IsNullOrWhiteSpace(es))
+                                    blockedPolicyExemptHosts.Add(es.Trim().TrimEnd('.').ToLowerInvariant());
+                            }
+                        }
                     }
                     else if (item is JsonValue jv && jv.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
                     {
-                        blockedPolicyHosts.Add(s.Trim().ToLowerInvariant());
+                        blockedPolicyHosts.Add(s.Trim().TrimEnd('.').ToLowerInvariant());
                     }
                 }
             }
+            host.LogActivity("browser.task.blocked_policy", $"rev={rev}", true, $"blocked={blockedPolicyHosts.Count}, exempt={blockedPolicyExemptHosts.Count}");
             return new JsonObject
             {
                 ["browser_instance_id"] = RuntimeIncarnation,
@@ -1436,9 +1451,19 @@ public sealed class BrowserEndpointV1Engine
                         return new CommandExecOutcome(false, "notStarted", null, target.LastDocumentKey, null, FailureCode: "navigationBlocked", AuditDetail: rawUrl);
 
                     var beforeDoc = target.LastDocumentKey;
+                    var beforeUrl = target.LastDocumentUrl;
                     var sw = Stopwatch.StartNew();
-                    await host.SendCdpAsync("Page.navigate", new { url = safeUrl }, ct).ConfigureAwait(false);
-                    await host.WaitForDocumentReadyAsync(ct, timeoutMs: 8000).ConfigureAwait(false);
+                    var navRes = await host.SendCdpAsync("Page.navigate", new { url = safeUrl }, ct).ConfigureAwait(false);
+                    if (navRes.ValueKind == JsonValueKind.Object
+                        && navRes.TryGetProperty("errorText", out var errEl)
+                        && errEl.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(errEl.GetString()))
+                    {
+                        var errText = errEl.GetString()!;
+                        if (!errText.Contains("ERR_ABORTED", StringComparison.OrdinalIgnoreCase))
+                            return new CommandExecOutcome(false, "unknown", null, target.LastDocumentKey, null, FailureCode: "unavailable", AuditDetail: errText);
+                    }
+                    await host.WaitForNavigationAsync(beforeUrl, safeUrl, ct, timeoutMs: 12000).ConfigureAwait(false);
                     var (meta, afterDoc) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     sw.Stop();
                     var receipt = new JsonObject
@@ -1452,10 +1477,11 @@ public sealed class BrowserEndpointV1Engine
                 case "reload":
                 {
                     var beforeDoc = target.LastDocumentKey;
+                    var beforeUrl = target.LastDocumentUrl;
                     var sw = Stopwatch.StartNew();
                     await host.EnsureCurrentPageUrlSafeAsync(allowAboutBlank: false, ct).ConfigureAwait(false);
                     await host.SendCdpAsync("Page.reload", new { ignoreCache = false }, ct).ConfigureAwait(false);
-                    await host.WaitForDocumentReadyAsync(ct, timeoutMs: 8000).ConfigureAwait(false);
+                    await host.WaitForNavigationAsync(beforeUrl, null, ct, timeoutMs: 10000).ConfigureAwait(false);
                     var (meta, afterDoc) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     sw.Stop();
                     var receipt = new JsonObject
@@ -1485,10 +1511,11 @@ public sealed class BrowserEndpointV1Engine
                         return new CommandExecOutcome(false, "notStarted", null, target.LastDocumentKey, null, FailureCode: "navigationBlocked", AuditDetail: targetUrl);
 
                     var beforeDoc = target.LastDocumentKey;
+                    var beforeUrl = target.LastDocumentUrl;
                     var sw = Stopwatch.StartNew();
                     var entryId = targetEntry.GetProperty("id").GetInt32();
                     await host.SendCdpAsync("Page.navigateToHistoryEntry", new { entryId }, ct).ConfigureAwait(false);
-                    await host.WaitForDocumentReadyAsync(ct, timeoutMs: 8000).ConfigureAwait(false);
+                    await host.WaitForNavigationAsync(beforeUrl, targetUrl, ct, timeoutMs: 10000).ConfigureAwait(false);
                     var (meta, afterDoc) = await ReadMetadataSnapshotCoreAsync(target, allowAboutBlank: false, ct).ConfigureAwait(false);
                     sw.Stop();
                     var receipt = new JsonObject
@@ -2101,6 +2128,7 @@ public sealed class BrowserEndpointV1Engine
             target.LastDocumentKey = MakeId("doc_");
         }
         target.LastViewportScope = MakeId("vp_");
+        host.UpdateActiveTabMetadata(url, title);
 
         var meta = new JsonObject
         {
@@ -2211,10 +2239,22 @@ public sealed class BrowserEndpointV1Engine
             var hostLower = uri.Host.Trim().TrimEnd('.').ToLowerInvariant();
             lock (stateLock)
             {
-                foreach (var blocked in blockedPolicyHosts)
+                var isExempt = false;
+                foreach (var ex in blockedPolicyExemptHosts)
                 {
-                    if (hostLower == blocked || hostLower.EndsWith("." + blocked, StringComparison.Ordinal))
-                        return null;
+                    if (hostLower == ex || hostLower.EndsWith("." + ex, StringComparison.Ordinal))
+                    {
+                        isExempt = true;
+                        break;
+                    }
+                }
+                if (!isExempt)
+                {
+                    foreach (var blocked in blockedPolicyHosts)
+                    {
+                        if (hostLower == blocked || hostLower.EndsWith("." + blocked, StringComparison.Ordinal))
+                            return null;
+                    }
                 }
             }
         }

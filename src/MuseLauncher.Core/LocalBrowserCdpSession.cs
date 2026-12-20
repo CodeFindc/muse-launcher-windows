@@ -696,6 +696,60 @@ public sealed class LocalBrowserCdpSession : IAsyncDisposable, IDisposable
     internal Task WaitForDocumentReadyInternalAsync(CancellationToken ct, int timeoutMs = 6000)
         => WaitForDocumentReadyAsync(ct, timeoutMs);
 
+    internal async Task WaitForNavigationInternalAsync(string? previousUrl, string? targetUrl, CancellationToken ct, int timeoutMs = 12000)
+    {
+        var deadline = Environment.TickCount64 + Math.Max(1500, timeoutMs);
+        var prev = (previousUrl ?? "").Trim();
+        var wantLeaveBlank = string.IsNullOrEmpty(prev) || string.Equals(prev, "about:blank", StringComparison.OrdinalIgnoreCase);
+        var expectUrlChange = !string.IsNullOrWhiteSpace(targetUrl)
+            && !string.Equals(prev, targetUrl.Trim(), StringComparison.OrdinalIgnoreCase);
+        var changeGraceDeadline = Environment.TickCount64 + 3500;
+        var sawLoadingOrChanged = false;
+
+        await Task.Delay(200, ct).ConfigureAwait(false);
+        while (Environment.TickCount64 < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var raw = await EvaluateJsonAsync(
+                    "JSON.stringify({href:String(location.href||''),state:String(document.readyState||'')})",
+                    ct).ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(raw);
+                var href = doc.RootElement.TryGetProperty("href", out var hEl) ? (hEl.GetString() ?? "").Trim() : "";
+                var state = doc.RootElement.TryGetProperty("state", out var sEl) ? (sEl.GetString() ?? "") : "";
+                var isBlank = string.IsNullOrEmpty(href) || string.Equals(href, "about:blank", StringComparison.OrdinalIgnoreCase);
+
+                if (wantLeaveBlank && isBlank)
+                {
+                    await Task.Delay(200, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (!string.Equals(href, prev, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(state, "loading", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawLoadingOrChanged = true;
+                }
+
+                var isReady = string.Equals(state, "complete", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(state, "interactive", StringComparison.OrdinalIgnoreCase);
+
+                if (isReady)
+                {
+                    if (!expectUrlChange || sawLoadingOrChanged || Environment.TickCount64 >= changeGraceDeadline)
+                        return;
+                }
+            }
+            catch
+            {
+                // 页面切换销毁旧 JS 执行上下文期间 Runtime.evaluate 会短暂抛错，说明新文档正在提交
+                sawLoadingOrChanged = true;
+            }
+            await Task.Delay(200, ct).ConfigureAwait(false);
+        }
+    }
+
     internal Task<(double X, double Y)> LocateElementCenterInternalAsync(string refId, CancellationToken ct)
         => LocateElementCenterAsync(refId, ct);
 
